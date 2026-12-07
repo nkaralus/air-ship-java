@@ -1,10 +1,14 @@
 {
-  "itemGroup.airship": "Airship",
+  "itemGroup.airship": "Airships",
   "block.airship.helm": "Airship Helm",
   "block.airship.balloon_block": "Balloon Block",
   "block.airship.steam_thruster": "Steam Thruster",
   "block.airship.cannon": "Ship Cannon",
   "item.airship.assembler_wrench": "Assembler Wrench",
+  "item.airship.fighter_kit": "Fighter Ship Kit",
+  "item.airship.corvette_kit": "Corvette Ship Kit",
+  "item.airship.frigate_kit": "Frigate Ship Kit",
   "entity.airship.airship": "Airship",
-  "message.airship.assembled": "Assembled airship: %s blocks (%s balloons, %s thrusters, %s cannons)"
+  "message.airship.assembled": "Assembled airship: %s blocks (%s balloons, %s thrusters, %s cannons)",
+  "message.airship.kit_deployed": "Deployed %s airship! Right-click the Helm to fly."
 }
