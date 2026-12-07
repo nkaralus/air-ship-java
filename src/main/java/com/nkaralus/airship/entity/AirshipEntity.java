@@ -3,8 +3,10 @@ package com.nkaralus.airship.entity;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.registry.ModEntities;
 import com.nkaralus.airship.ship.ShipAssemblyCore;
+import com.nkaralus.airship.ship.ShipTuning;
 import com.nkaralus.airship.telemetry.ForgeTelemetryBridge;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -14,6 +16,9 @@ import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -65,6 +70,8 @@ public class AirshipEntity extends Entity {
     private CompoundTag lastParsedTag = new CompoundTag();
     private int balloonCount;
     private int thrusterCount;
+    private ShipTuning.Tier tier = ShipTuning.Tier.FIGHTER;
+    private long lastFireTick = Long.MIN_VALUE / 4;
 
     public AirshipEntity(EntityType<? extends AirshipEntity> type, Level level) {
         super(type, level);
@@ -147,18 +154,20 @@ public class AirshipEntity extends Entity {
         if (!level().isClientSide) {
             Entity controller = getControllingPassenger();
             Vec3 delta = getDeltaMovement();
-            double vx = delta.x * 0.985;
+            double vx = delta.x * ShipTuning.DRAG;
             double vy = delta.y * 0.90;
-            double vz = delta.z * 0.985;
+            double vz = delta.z * ShipTuning.DRAG;
 
             if (controller instanceof Player pilot) {
-                float turn = -pilot.xxa * 3.5f;
+                float turn = -pilot.xxa * ShipTuning.TURN_DEGREES_PER_TICK;   // left input (xxa > 0) turns left = yaw decreases
                 setYRot(getYRot() + turn);
 
                 double yawRad = Math.toRadians(getYRot());
-                double forwardX = -Math.sin(yawRad);
-                double forwardZ = Math.cos(yawRad);
-                double thrust = (0.04 + Math.min(0.08, thrusterCount * 0.015)) * pilot.zza;
+                // The bow is hull-local -Z and the hull is rotated by (cos, sin) of the yaw (see carryStandingPassengers / the renderer), so forward is
+                // R(yaw) * (0, 0, -1) = (sin yaw, -cos yaw): yaw 0 flies north (-Z) with the stern thrusters (+Z) behind, yaw 90 flies east (+X).
+                double forwardX = Math.sin(yawRad);
+                double forwardZ = -Math.cos(yawRad);
+                double thrust = ShipTuning.thrust(getTier(), thrusterCount) * pilot.zza;
                 vx += forwardX * thrust;
                 vz += forwardZ * thrust;
 
@@ -171,7 +180,7 @@ public class AirshipEntity extends Entity {
                 if (tickCount % 5 == 0) {
                     int hdg = Math.floorMod(Math.round(getYRot()), 360);
                     double speed = Math.sqrt(vx * vx + vz * vz) * 20.0;
-                    String shipClass = getVoxels().size() > 500 ? "Frigate" : (getVoxels().size() > 100 ? "Corvette" : "Skiff");
+                    String shipClass = getTier().label();
                     pilot.displayClientMessage(
                             Component.literal(String.format("%s | HDG %03d° | ALT %d | %.1f m/s", shipClass, hdg, (int) getY(), speed)),
                             true
@@ -224,10 +233,12 @@ public class AirshipEntity extends Entity {
         }
     }
 
-    public void fireCannons(Player gunner) {
+    /** Fires every mounted cannon along the gunner's look direction and returns how many fired. No seat or cooldown check: see {@link #fireCannonsFrom}. */
+    public int fireCannons(Player gunner) {
         if (level().isClientSide) {
-            return;
+            return 0;
         }
+        int fired = 0;
         double yawRad = Math.toRadians(getYRot());
         double cos = Math.cos(yawRad);
         double sin = Math.sin(yawRad);
@@ -241,8 +252,40 @@ public class AirshipEntity extends Entity {
                 CannonballEntity ball = new CannonballEntity(level(), wx + look.x * 1.2, wy, wz + look.z * 1.2, this);
                 ball.shoot(look.x, look.y, look.z, 2.4f, 0.5f);
                 level().addFreshEntity(ball);
+                fired++;
+                blast(wx + look.x * 1.2, wy, wz + look.z * 1.2);
             }
         }
+        return fired;
+    }
+
+    /** Muzzle blast: a thump and smoke + flame. Purely cosmetic, it never damages anything. */
+    private void blast(double x, double y, double z) {
+        level().playSound(null, x, y, z, SoundEvents.GENERIC_EXPLODE.value(), SoundSource.NEUTRAL, 1.2f, 0.7f + random.nextFloat() * 0.2f);
+        if (level() instanceof ServerLevel server) {
+            server.sendParticles(ParticleTypes.LARGE_SMOKE, x, y, z, 8, 0.15, 0.15, 0.15, 0.02);
+            server.sendParticles(ParticleTypes.FLAME, x, y, z, 5, 0.1, 0.1, 0.1, 0.03);
+        }
+    }
+
+    /**
+     * The in-game firing path (right-click on the ship, the fire key, left-click while seated). Only a player seated on THIS ship may fire, and a salvo
+     * is only allowed every {@link ShipTuning#CANNON_COOLDOWN_TICKS} ticks. Returns true when a salvo went out.
+     */
+    public boolean fireCannonsFrom(Player gunner) {
+        if (level().isClientSide || gunner.getVehicle() != this) {
+            return false;
+        }
+        long now = level().getGameTime();
+        if (now - lastFireTick < ShipTuning.CANNON_COOLDOWN_TICKS) {
+            gunner.displayClientMessage(Component.translatable("message.airship.cannons_reloading"), true);
+            return false;
+        }
+        if (fireCannons(gunner) == 0) {
+            return false;
+        }
+        lastFireTick = now;
+        return true;
     }
 
     public void dockToWorld() {
@@ -271,6 +314,8 @@ public class AirshipEntity extends Entity {
         if (!level().isClientSide) {
             if (player.isShiftKeyDown()) {
                 dockToWorld();
+            } else if (player.getVehicle() == this) {
+                fireCannonsFrom(player);
             } else if (!player.isPassenger()) {
                 player.startRiding(this);
             }
@@ -304,8 +349,21 @@ public class AirshipEntity extends Entity {
         if (tag != lastParsedTag) {
             lastParsedTag = tag;
             cachedVoxels = parseVoxels(tag);
+            int minZ = Integer.MAX_VALUE;
+            int maxZ = Integer.MIN_VALUE;
+            for (VoxelEntry voxel : cachedVoxels) {
+                minZ = Math.min(minZ, voxel.dz());
+                maxZ = Math.max(maxZ, voxel.dz());
+            }
+            tier = ShipTuning.tierForHullLength(cachedVoxels.isEmpty() ? 0 : maxZ - minZ + 1);
         }
         return cachedVoxels;
+    }
+
+    /** The ship class (Fighter / Corvette / Frigate), which sets its top speed; follows the captured hull's length. */
+    public ShipTuning.Tier getTier() {
+        getVoxels();
+        return tier;
     }
 
     public float getShipPitch() {

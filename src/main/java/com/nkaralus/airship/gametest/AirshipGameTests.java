@@ -5,8 +5,10 @@ import com.nkaralus.airship.entity.AirshipEntity;
 import com.nkaralus.airship.entity.CannonballEntity;
 import com.nkaralus.airship.item.ShipKitItem.ShipClass;
 import com.nkaralus.airship.registry.ModBlocks;
+import com.nkaralus.airship.network.FireCannonsPayload;
 import com.nkaralus.airship.registry.ModItems;
 import com.nkaralus.airship.ship.ShipAssemblyCore;
+import com.nkaralus.airship.ship.ShipTuning;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.gametest.framework.GameTest;
@@ -53,7 +55,6 @@ public class AirshipGameTests {
     private static final String EMPTY = "empty";
     /** Deck layer, well clear of the ground so a hull never touches terrain (the flood fill would capture it). */
     private static final int DECK_Y = 8;
-    private static final double DRAG = 0.985;
 
     // ------------------------------------------------------------------------------------------------ rigs and helpers
 
@@ -222,57 +223,189 @@ public class AirshipGameTests {
         helmAssemblesSingleEntity(helper, ShipClass.FRIGATE);
     }
 
-    // ------------------------------------------------------------------------------------------------ 3. forward thrust
+    // ------------------------------------------------------------------------------------------------ 3. flight: bow-forward heading, class top speeds, turning
 
-    /** Speed after n ticks of full forward input: v_n = thrust * (1 - DRAG^n) / (1 - DRAG), with thrust = 0.04 + min(0.08, 0.015 * thrusters). */
-    /** Emulates a held W key: a real client re-sends its input every tick, whereas the riding player's input decays by 0.98 per tick on its own. */
-    private static void holdForward(Player pilot) {
-        pilot.zza = 1.0f;
-        pilot.xxa = 0.0f;
+    /** The pilot's held keys. A real client re-sends its input every tick, whereas a riding player's input decays by 0.98 per tick on its own. */
+    private static void holdInput(Player pilot, float forward, float strafeLeft) {
+        pilot.zza = forward;
+        pilot.xxa = strafeLeft;
     }
 
-    private static double modelSpeed(int thrusters, int n) {
-        double thrust = 0.04 + Math.min(0.08, thrusters * 0.015);
-        return thrust * (1 - Math.pow(DRAG, n)) / (1 - DRAG);
+    /** Intended top speeds, written out here as the design numbers (m/s) rather than read from ShipTuning: Fighter 22, Corvette 18, Frigate 14. */
+    private static double topSpeedBlocksPerTick(ShipClass shipClass) {
+        return switch (shipClass) {
+            case FIGHTER -> 22.0 / 20.0;
+            case CORVETTE -> 18.0 / 20.0;
+            case FRIGATE -> 14.0 / 20.0;
+        };
     }
 
-    private static double modelDistance(int thrusters, int n) {
+    /** One tick of v = v * 0.94 + thrust with thrust = top * (1 - 0.94): after n ticks of full input the speed is top * (1 - 0.94^n). */
+    private static double speedAfter(double top, int n) {
+        return top * (1.0 - Math.pow(0.94, n));
+    }
+
+    private static double distanceAfter(double top, int n) {
         double sum = 0;
         for (int k = 1; k <= n; k++) {
-            sum += modelSpeed(thrusters, k);
+            sum += speedAfter(top, k);
         }
         return sum;
     }
 
-    @GameTest(template = EMPTY, timeoutTicks = 120)
-    public static void forwardThrustMovesShipAtExpectedSpeed(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 12);
+    /** Flies a fighter with the given heading for 30 ticks and checks it travelled along (dirX, dirZ) at the modelled speed with no drift. */
+    private static void flyAlong(GameTestHelper helper, float yaw, int cx, int cz, double dirX, double dirZ) {
+        Rig rig = deployKit(helper, ShipClass.FIGHTER, cx, cz);
         AirshipEntity ship = activateHelm(helper, rig);
+        ship.setYRot(yaw);
+        double top = topSpeedBlocksPerTick(ShipClass.FIGHTER);
         Vec3 start = ship.position();
-        float startYaw = ship.getYRot();
-        holdForward(rig.player());                        // full forward on the pilot's input
+        holdInput(rig.player(), 1.0f, 0.0f);
         List<Vec3> trail = new ArrayList<>();
         helper.startSequence()
                 .thenExecuteFor(30, () -> {
-                    holdForward(rig.player());
+                    holdInput(rig.player(), 1.0f, 0.0f);
                     trail.add(ship.position());
                 })
                 .thenExecute(() -> {
                     int n = ship.tickCount;
                     helper.assertTrue(n >= 28, "ship only ticked " + n + " times in 30 ticks");
                     double last = trail.get(trail.size() - 1).distanceTo(trail.get(trail.size() - 2));
-                    double want = modelSpeed(1, n);
-                    helper.assertTrue(Math.abs(last - want) <= want * 0.03, String.format("speed %.4f b/t after %d ticks, model %.4f (stalled or dragged)", last, n, want));
+                    double want = speedAfter(top, n);
+                    helper.assertTrue(Math.abs(last - want) <= want * 0.03, String.format("speed %.4f b/t after %d ticks, expected %.4f (stalled or dragged)", last, n, want));
                     for (int i = 2; i < trail.size(); i++) {
                         double prev = trail.get(i - 1).distanceTo(trail.get(i - 2));
                         double cur = trail.get(i).distanceTo(trail.get(i - 1));
                         helper.assertTrue(cur >= prev - 1.0e-9, String.format("speed dipped from %.4f to %.4f at sample %d: ship stalled", prev, cur, i));
                     }
                     Vec3 moved = ship.position().subtract(start);
-                    double wantDist = modelDistance(1, n);
-                    helper.assertTrue(Math.abs(moved.z - wantDist) <= wantDist * 0.03, String.format("moved %.3f blocks forward, model %.3f", moved.z, wantDist));
-                    helper.assertTrue(Math.abs(moved.x) < 1.0e-6 && Math.abs(moved.y) < 1.0e-6, "ship drifted sideways/vertically: " + moved);
-                    helper.assertTrue(ship.getYRot() == startYaw, "ship yawed without steering input");
+                    double along = moved.x * dirX + moved.z * dirZ;
+                    double side = Math.abs(moved.x * dirZ - moved.z * dirX);
+                    double wantDist = distanceAfter(top, n);
+                    helper.assertTrue(along > 0, "ship flew backwards along its heading: " + moved);
+                    helper.assertTrue(Math.abs(along - wantDist) <= wantDist * 0.03, String.format("moved %.3f blocks forward, expected %.3f", along, wantDist));
+                    helper.assertTrue(side < 1.0e-6 && Math.abs(moved.y) < 1.0e-6, "ship drifted sideways/vertically: " + moved);
+                    helper.assertTrue(ship.getYRot() == yaw, "ship yawed without steering input");
+                })
+                .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 120)
+    public static void bowLeadsAtYawZeroAndSternThrustersTrail(GameTestHelper helper) {
+        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 40);
+        AirshipEntity ship = activateHelm(helper, rig);
+        int thrusterDz = 0;
+        int thrusters = 0;
+        for (AirshipEntity.VoxelEntry v : ship.getVoxels()) {
+            if (v.state().is(ModBlocks.STEAM_THRUSTER.get())) {
+                thrusterDz += v.dz();
+                thrusters++;
+            }
+        }
+        helper.assertTrue(thrusters > 0 && thrusterDz > 0, "the steam thrusters must sit at the stern (+Z) of the hull");
+        final int sternSide = thrusterDz;
+        holdInput(rig.player(), 1.0f, 0.0f);
+        Vec3 start = ship.position();
+        helper.startSequence()
+                .thenExecuteFor(20, () -> holdInput(rig.player(), 1.0f, 0.0f))
+                .thenExecute(() -> {
+                    Vec3 moved = ship.position().subtract(start);
+                    helper.assertTrue(moved.z < -1.0, "yaw 0 must fly the bow (-Z) first, but the ship moved " + moved);
+                    helper.assertTrue(moved.z * sternSide < 0, "the ship is flying stern-first: it moves toward the thrusters");
+                })
+                .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 120)
+    public static void forwardThrustAtYawZeroFliesNorthAtExpectedSpeed(GameTestHelper helper) {
+        flyAlong(helper, 0.0f, 24, 40, 0.0, -1.0);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 120)
+    public static void forwardThrustAtYawNinetyFliesEastAtExpectedSpeed(GameTestHelper helper) {
+        flyAlong(helper, 90.0f, 12, 28, 1.0, 0.0);
+    }
+
+    /** Holds full thrust for 150 ticks (re-centring the ship every 20 so it stays inside loaded chunks) and checks the terminal speed. */
+    private static void reachesTopSpeed(GameTestHelper helper, ShipClass shipClass) {
+        Rig rig = deployKit(helper, shipClass, 24, 40);
+        AirshipEntity ship = activateHelm(helper, rig);
+        double top = topSpeedBlocksPerTick(shipClass);
+        Vec3 home = ship.position();
+        double[] peak = {0.0};
+        double[] at20 = {0.0};
+        double[] at45 = {0.0};
+        holdInput(rig.player(), 1.0f, 0.0f);
+        helper.startSequence()
+                .thenExecuteFor(150, () -> {
+                    holdInput(rig.player(), 1.0f, 0.0f);
+                    double speed = ship.getDeltaMovement().horizontalDistance();
+                    peak[0] = Math.max(peak[0], speed);
+                    if (ship.tickCount == 20) {
+                        at20[0] = speed;
+                    }
+                    if (ship.tickCount == 45) {
+                        at45[0] = speed;
+                    }
+                    if (ship.tickCount % 20 == 0) {
+                        ship.setPos(home);
+                    }
+                })
+                .thenExecute(() -> {
+                    double last = ship.getDeltaMovement().horizontalDistance();
+                    String who = shipClass.name();
+                    helper.assertTrue(ship.getTier().name().equals(shipClass.name()), who + " was classed as " + ship.getTier());
+                    helper.assertTrue(Math.abs(last - top) <= top * 0.01, String.format("%s settled at %.2f m/s, design top speed %.2f m/s", who, last * 20, top * 20));
+                    helper.assertTrue(peak[0] <= top * 1.001, String.format("%s overshot its top speed: %.2f m/s > %.2f m/s", who, peak[0] * 20, top * 20));
+                    helper.assertTrue(at20[0] >= top * 0.60, String.format("%s accelerates too slowly: %.2f m/s after 1 s (top %.2f)", who, at20[0] * 20, top * 20));
+                    helper.assertTrue(at45[0] >= top * 0.90, String.format("%s accelerates too slowly: %.2f m/s after 2.25 s (top %.2f)", who, at45[0] * 20, top * 20));
+                })
+                .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 260)
+    public static void fighterReachesTwentyTwoMetresPerSecond(GameTestHelper helper) {
+        reachesTopSpeed(helper, ShipClass.FIGHTER);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 260)
+    public static void corvetteReachesEighteenMetresPerSecond(GameTestHelper helper) {
+        reachesTopSpeed(helper, ShipClass.CORVETTE);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 260)
+    public static void frigateReachesFourteenMetresPerSecond(GameTestHelper helper) {
+        reachesTopSpeed(helper, ShipClass.FRIGATE);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 120)
+    public static void steeringTurnsCrisplyInTheRightDirection(GameTestHelper helper) {
+        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 40);
+        AirshipEntity ship = activateHelm(helper, rig);
+        float[] yaw = {0.0f};
+        int[] tick = {0};
+        helper.startSequence()
+                .thenExecute(() -> {
+                    holdInput(rig.player(), 0.0f, 1.0f);                 // left
+                    yaw[0] = ship.getYRot();
+                    tick[0] = ship.tickCount;
+                })
+                .thenExecuteFor(10, () -> holdInput(rig.player(), 0.0f, 1.0f))
+                .thenExecute(() -> {
+                    int ticks = ship.tickCount - tick[0];
+                    float turned = ship.getYRot() - yaw[0];
+                    helper.assertTrue(ticks >= 9 && turned < 0, "left steering must decrease yaw, turned " + turned);
+                    helper.assertTrue(Math.abs(turned / ticks + 3.5f) < 0.01f, String.format("turn rate %.2f deg/tick, expected 3.5", turned / ticks));
+                    holdInput(rig.player(), 0.0f, -1.0f);                // right
+                    yaw[0] = ship.getYRot();
+                    tick[0] = ship.tickCount;
+                })
+                .thenExecuteFor(10, () -> holdInput(rig.player(), 0.0f, -1.0f))
+                .thenExecute(() -> {
+                    int ticks = ship.tickCount - tick[0];
+                    float turned = ship.getYRot() - yaw[0];
+                    helper.assertTrue(ticks >= 9 && turned > 0, "right steering must increase yaw, turned " + turned);
+                    helper.assertTrue(Math.abs(turned / ticks - 3.5f) < 0.01f, String.format("turn rate %.2f deg/tick, expected 3.5", turned / ticks));
                 })
                 .thenSucceed();
     }
@@ -281,21 +414,21 @@ public class AirshipGameTests {
 
     @GameTest(template = EMPTY, timeoutTicks = 120)
     public static void passengerOnDeckStaysCarriedMidFlight(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.CORVETTE, 24, 12);
+        Rig rig = deployKit(helper, ShipClass.CORVETTE, 24, 44);
         AirshipEntity ship = activateHelm(helper, rig);
-        holdForward(rig.player());
+        holdInput(rig.player(), 1.0f, 0.0f);
         // an interior deck plank (dx=0, dz=-3): the deck top is the ship origin height
         Pig pig = helper.spawnWithNoFreeWill(EntityType.PIG, rel(helper, ship).add(0.0, 0.0, -3.0));
         Vec3 offset = pig.position().subtract(ship.position());
         Vec3 shipStart = ship.position();
         helper.startSequence()
                 .thenExecuteFor(40, () -> {
-                    holdForward(rig.player());
+                    holdInput(rig.player(), 1.0f, 0.0f);
                     double drop = ship.getY() - pig.getY();
                     helper.assertTrue(drop < 0.3, String.format("passenger sank %.2f below the deck at tick %d: it is falling through", drop, ship.tickCount));
                 })
                 .thenExecute(() -> {
-                    helper.assertTrue(ship.position().subtract(shipStart).z > 5.0, "ship did not fly: the test would prove nothing");
+                    helper.assertTrue(ship.position().subtract(shipStart).z < -5.0, "ship did not fly bow-first (-Z): the test would prove nothing");
                     helper.assertTrue(pig.isAlive(), "passenger died");
                     Vec3 now = pig.position().subtract(ship.position());
                     helper.assertTrue(now.distanceTo(offset) < 0.35, String.format("passenger drifted off its deck spot by %.2f blocks (offset %s -> %s)", now.distanceTo(offset), offset, now));
@@ -363,6 +496,66 @@ public class AirshipGameTests {
                     helper.assertTrue(ship.getVoxels().size() == voxels, "ship lost hull blocks: " + ship.getVoxels().size() + " of " + voxels);
                     helper.assertTrue(ship.position().distanceTo(shipPos) < 0.05, "the ship was shoved by its own cannon fire: " + ship.position().subtract(shipPos));
                     helper.assertTrue(!helper.getBlockState(new BlockPos(24, DECK_Y, 30)).isAir(), "the target wall vanished: the balls never reached it");
+                })
+                .thenSucceed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ 5b. player-triggered cannon firing
+
+    private static List<CannonballEntity> balls(GameTestHelper helper) {
+        return helper.getLevel().getEntitiesOfClass(CannonballEntity.class, helper.getBounds());
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 200)
+    public static void seatedPilotFiresCannonsWithCooldownAndNoSelfDamage(GameTestHelper helper) {
+        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 8);
+        AirshipEntity ship = activateHelm(helper, rig);
+        Player pilot = rig.player();
+        pilot.setYRot(0.0f);
+        pilot.setXRot(0.0f);                                           // look due south, level
+        Player stranger = helper.makeMockPlayer(GameType.CREATIVE);    // not seated on the ship
+        Vec3 away = ship.position().add(0.0, 0.0, -6.0);
+        stranger.moveTo(away.x, away.y, away.z, 0.0f, 0.0f);
+        wall(helper, 30, 24, DECK_Y);
+
+        AtomicInteger hurtChecks = new AtomicInteger();
+        Consumer<EntityInvulnerabilityCheckEvent> spy = event -> {
+            if (event.getEntity() == ship || event.getEntity() == pilot) {
+                hurtChecks.incrementAndGet();
+            }
+        };
+        NeoForge.EVENT_BUS.addListener(spy);
+        float pilotHealth = pilot.getHealth();
+        Vec3 shipPos = ship.position();
+        helper.startSequence()
+                .thenExecute(() -> {
+                    helper.assertTrue(!FireCannonsPayload.fire(stranger), "a player who is not seated on the ship fired its cannons through the network path");
+                    helper.assertTrue(balls(helper).isEmpty(), "an unseated player's request spawned cannonballs");
+                    helper.assertTrue(ship.interact(pilot, InteractionHand.MAIN_HAND).consumesAction(), "right-clicking the ship as its pilot did nothing");
+                    helper.assertTrue(balls(helper).size() == 2, "right-click fired " + balls(helper).size() + " cannonballs, expected 2 (one per cannon)");
+                    for (CannonballEntity ball : balls(helper)) {
+                        helper.assertTrue(ball.getOwner() == ship, "cannonball is not owned by the firing ship");
+                    }
+                })
+                .thenExecuteAfter(5, () -> {
+                    helper.assertTrue(!FireCannonsPayload.fire(pilot), "the cooldown let a second salvo out after 5 ticks");
+                    helper.assertTrue(!ship.fireCannonsFrom(pilot), "fireCannonsFrom ignored the cooldown");
+                    ship.interact(pilot, InteractionHand.MAIN_HAND);
+                    helper.assertTrue(balls(helper).size() <= 2, "right-click during the cooldown spawned extra cannonballs");
+                })
+                .thenWaitUntil(() -> helper.assertTrue(balls(helper).isEmpty(), "first salvo is still flying"))
+                .thenWaitUntil(() -> helper.assertTrue(ship.tickCount >= ShipTuning.CANNON_COOLDOWN_TICKS + 10, "waiting out the cooldown"))
+                .thenExecute(() -> {
+                    helper.assertTrue(FireCannonsPayload.fire(pilot), "the fire key (network path) did not fire after the cooldown");
+                    helper.assertTrue(balls(helper).size() == 2, "network salvo spawned " + balls(helper).size() + " cannonballs, expected 2");
+                })
+                .thenWaitUntil(() -> helper.assertTrue(balls(helper).isEmpty(), "second salvo is still flying"))
+                .thenExecute(() -> {
+                    NeoForge.EVENT_BUS.unregister(spy);
+                    helper.assertTrue(hurtChecks.get() == 0, "something tried to damage the owning ship or its pilot " + hurtChecks.get() + " time(s)");
+                    helper.assertTrue(pilot.getHealth() == pilotHealth, "the pilot took damage from the ship's own cannons");
+                    helper.assertTrue(ship.isAlive() && ship.getVoxels().size() > 0, "owning AirshipEntity was damaged");
+                    helper.assertTrue(ship.position().distanceTo(shipPos) < 0.05, "the ship was shoved by its own cannon fire");
                 })
                 .thenSucceed();
     }

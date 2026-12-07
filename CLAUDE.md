@@ -13,3 +13,8 @@ Every change MUST pass:
 - **Single-Entity Ship (`AirshipEntity`):** Connected hull/balloon/thruster/cannon blocks are captured into a single `AirshipEntity` with a block palette and local `(dx, dy, dz)` voxel grid.
 - **Zero Per-Block Entity Lag:** Render the entire captured voxel grid in one `AirshipEntityRenderer` pass.
 - **Minecraft 1.21.1 Data Layout:** Recipes live under `data/airship/recipe/*.json` (singular `recipe`), not `recipes/`.
+
+## Flight & weapons (tuned by `ship/ShipTuning.java`, asserted by `AirshipGameTests`)
+- **Heading:** the bow is hull-local `-Z`, the stern thrusters `+Z`. Forward is `(sin yaw, -cos yaw)`: yaw 0 flies north (`-Z`), yaw 90 flies east (`+X`).
+- **Top speeds:** Fighter 22 m/s, Corvette 18 m/s, Frigate 14 m/s (class = bow-to-stern hull length 7 / 11 / 17). `v = v * 0.94 + thrust`, 70 degrees/s steering. Change speeds only in `ShipTuning`, then update the GameTest numbers.
+- **Cannons:** a seated pilot fires with right-click on the ship, the `R` key (`key.airship.fire_cannons`) or left-click. The client only sends `FireCannonsPayload`; the server checks the seat and a 30-tick cooldown. Cannonballs never damage their own ship or its riders.

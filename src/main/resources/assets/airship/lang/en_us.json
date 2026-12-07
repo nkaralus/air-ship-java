@@ -10,5 +10,8 @@
   "item.airship.frigate_kit": "Frigate Ship Kit",
   "entity.airship.airship": "Airship",
   "message.airship.assembled": "Assembled airship: %s blocks (%s balloons, %s thrusters, %s cannons)",
-  "message.airship.kit_deployed": "Deployed %s airship! Right-click the Helm to fly."
+  "message.airship.kit_deployed": "Deployed %s airship! Right-click the Helm to fly.",
+  "message.airship.cannons_reloading": "Cannons reloading...",
+  "key.airship.fire_cannons": "Fire Ship Cannons",
+  "key.categories.airship": "Airship"
 }
