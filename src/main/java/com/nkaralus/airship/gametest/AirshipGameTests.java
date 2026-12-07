@@ -448,9 +448,12 @@ public class AirshipGameTests {
         flyHeading(helper, Direction.SOUTH, 24, 10);
     }
 
-    /** Holds full thrust for 150 ticks (re-centring the ship every 20 so it stays inside loaded chunks) and checks the terminal speed. */
+    /**
+     * Holds full thrust for 150 ticks and checks the terminal speed. The ship is re-centred every 10 ticks (at most 11 blocks of travel) so its bow
+     * never leaves the test volume and rams the neighbouring test's ship; the Frigate starts with its stern at the south edge for the same reason.
+     */
     private static void reachesTopSpeed(GameTestHelper helper, ShipClass shipClass) {
-        Rig rig = deploy(helper, shipClass, 24, shipClass == ShipClass.FRIGATE ? 30 : 40);
+        Rig rig = deploy(helper, shipClass, 24, shipClass == ShipClass.FRIGATE ? 33 : 40);
         AirshipEntity ship = activateHelm(helper, rig);
         double top = topSpeedBlocksPerTick(shipClass);
         Vec3 home = ship.position();
@@ -469,7 +472,7 @@ public class AirshipGameTests {
                     if (ship.tickCount == 45) {
                         at45[0] = speed;
                     }
-                    if (ship.tickCount % 20 == 0) {
+                    if (ship.tickCount % 10 == 0) {
                         ship.setPos(home);
                     }
                 })

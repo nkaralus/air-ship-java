@@ -83,7 +83,8 @@ public class AirshipEntity extends Entity {
     private static final Vec3 PILOT_SEAT = new Vec3(0.0, 0.0, 1.0);
     private static final Vec3 PASSENGER_SEAT = new Vec3(0.0, 0.0, 2.0);
     /** How long (ticks) a Jump / Sneak order stays valid without being refreshed by the client. */
-    private static final int ORDER_FRESH_TICKS = 8;
+    /** The client re-sends a held climb key every tick, so an order goes stale after 2 ticks: releasing the key stops the climb at once. */
+    private static final int ORDER_FRESH_TICKS = 2;
     /** Tallest step an entity walks up without jumping. */
     private static final double STEP_HEIGHT = 0.6;
 
@@ -576,15 +577,20 @@ public class AirshipEntity extends Entity {
         BlockPos.MutableBlockPos cell = new BlockPos.MutableBlockPos();
         for (int i = 0; i < shell.length; i += 3) {
             double wx = at.x + shell[i] * cos - shell[i + 2] * sin;
-            double wy = at.y + shell[i + 1] + 0.5;
+            double bottom = at.y + shell[i + 1];
             double wz = at.z + shell[i] * sin + shell[i + 2] * cos;
-            cell.set(Mth.floor(wx + 0.5), Mth.floor(wy), Mth.floor(wz + 0.5));
-            if (!level().hasChunkAt(cell)) {
-                return true;
-            }
-            BlockState state = level().getBlockState(cell);
-            if (!state.isAir() && !state.getCollisionShape(level(), cell).isEmpty()) {
-                return true;
+            // every world cell the voxel's full height overlaps, not just its centre: the belly must never sink into the ground
+            int y0 = Mth.floor(bottom + 1.0e-4);
+            int y1 = Mth.floor(bottom + 1.0 - 1.0e-4);
+            for (int cy = y0; cy <= y1; cy++) {
+                cell.set(Mth.floor(wx + 0.5), cy, Mth.floor(wz + 0.5));
+                if (!level().hasChunkAt(cell)) {
+                    return true;
+                }
+                BlockState state = level().getBlockState(cell);
+                if (!state.isAir() && !state.getCollisionShape(level(), cell).isEmpty()) {
+                    return true;
+                }
             }
         }
         return false;
