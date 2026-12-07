@@ -32,6 +32,7 @@ neoForge {
         gameTestServer {
             type = 'gameTestServer'
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+            systemProperty 'cora.services.autostart', 'false'     // headless tests never launch Cora's brain / voice
         }
 
         data {
@@ -96,4 +97,45 @@ tasks.named('jar') {
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
+}
+
+// Before Minecraft boots, stop the heavy GPU workers (the 14B coder and the vision model) so the 12 GB card never runs out of memory.
+// The ports come from the shared manifest (~/.forge_models.json or FORGE_MODELS_JSON): every worker marked "heavy". Only llama-server
+// processes listening on those ports are stopped; Cora's :8082 brain and :8085 voice server (not heavy) keep running.
+tasks.register('freeHeavyGpuWorkers') {
+    group = 'cora'
+    description = 'Stops llama-server processes on the heavy worker ports listed in .forge_models.json (keeps :8082 / :8085).'
+    doLast {
+        def manifest = file(System.getenv('FORGE_MODELS_JSON') ?: "${System.getProperty('user.home')}/.forge_models.json")
+        if (!manifest.exists()) {
+            logger.lifecycle("freeHeavyGpuWorkers: no ${manifest}, nothing to stop")
+            return
+        }
+        def json = new groovy.json.JsonSlurper().parse(manifest)
+        def keep = [8082, 8085] as Set
+        def ports = (json.workers ?: [:]).values().findAll { it instanceof Map && it.heavy == true && it.port instanceof Number }
+                .collect { (it.port as Number).intValue() }.findAll { !keep.contains(it) }.unique().sort()
+        if (ports.isEmpty()) {
+            logger.lifecycle('freeHeavyGpuWorkers: the manifest lists no heavy worker ports')
+            return
+        }
+        if (!System.getProperty('os.name').toLowerCase().contains('win')) {
+            logger.lifecycle("freeHeavyGpuWorkers: Windows only; stop the workers on ${ports} yourself")
+            return
+        }
+        def script = "\$ports = @(${ports.join(',')}); " +
+                "\$hits = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { \$ports -contains \$_.LocalPort }; " +
+                "\$stopped = 0; foreach (\$h in \$hits) { \$p = Get-Process -Id \$h.OwningProcess -ErrorAction SilentlyContinue; " +
+                "if (\$p -and \$p.ProcessName -eq 'llama-server') { Write-Output ('stopping llama-server PID ' + \$p.Id + ' on :' + \$h.LocalPort); " +
+                "Stop-Process -Id \$p.Id -Force; \$stopped++ } }; " +
+                "if (\$stopped -eq 0) { Write-Output ('no heavy worker running on ' + (\$ports -join ', ')) }"
+        def proc = new ProcessBuilder('powershell', '-NoProfile', '-NonInteractive', '-Command', script).redirectErrorStream(true).start()
+        proc.inputStream.eachLine { logger.lifecycle("freeHeavyGpuWorkers: ${it}") }
+        if (proc.waitFor() != 0) {
+            logger.warn("freeHeavyGpuWorkers: PowerShell exited with ${proc.exitValue()}; Minecraft starts anyway")
+        }
+    }
+}
+tasks.matching { it.name == 'runClient' || it.name == 'runServer' }.configureEach {
+    dependsOn 'freeHeavyGpuWorkers'
 }

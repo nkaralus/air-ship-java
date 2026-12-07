@@ -35,8 +35,7 @@ import java.util.function.Consumer;
  * <ul>
  *   <li>{@code /cora <msg>}: ask the Qwen 3B slot brain on {@code :8082} (mule-protocol JSON slot frame); the reply text is shown and its mood applied.</li>
  *   <li>{@code /cora idea <thought>}: keep a thought in Cora's section of Mule ({@code :8765/api/cora/mind}, channel {@code thought}).</li>
- *   <li>{@code /cora voice}: toggles spoken replies for you; each reply is then also posted to Cora's context feed ({@code :8771}, category
- *       {@code voice_reply}) for the CPU voice bridge (faster-whisper + piper) on the host.</li>
+ *   <li>{@code /cora voice}: toggles spoken replies for you; each reply is also sent to the CPU voice sidecar ({@code :8085/speak}, piper).</li>
  *   <li>{@code /cora spawn}: wake your Cora as a drone beside you (or call her back).</li>
  *   <li>{@code /cora dock} / {@code /cora follow}: snap the drone into the nearest Forge Holo Emitter as a hologram / fold it back into the drone.</li>
  *   <li>{@code /cora status} / {@code /cora note <text>} (operators only): the dev telemetry bridge.</li>
@@ -48,7 +47,8 @@ public final class CoraMuleBridge {
     public static final String BRAIN_URL = System.getProperty("forge.cora.brain", "http://127.0.0.1:8082/v1/chat/completions");
     /** Cora's own section of Mule (table cora_entries), never the engineering notes written through /api/write. */
     public static final String CORA_MIND_URL = System.getProperty("forge.cora.rag", "http://127.0.0.1:8765") + "/api/cora/mind";
-    public static final String VOICE_FEED_URL = System.getProperty("forge.cora.url", "http://127.0.0.1:8771") + "/api/cora/context";
+    /** The CPU voice sidecar (java-forge-mcp cora_voice_server.py): POST /speak {text, mood} plays the line through piper. */
+    public static final String VOICE_SPEAK_URL = "http://127.0.0.1:" + CoraServiceConfig.VOICE_PORT + "/speak";
 
     private static final ExecutorService VT_EXEC = Executors.newVirtualThreadPerTaskExecutor();
     private static final HttpClient HTTP = HttpClient.newBuilder()
@@ -83,7 +83,7 @@ public final class CoraMuleBridge {
                 .then(Commands.literal("voice").executes(ctx -> {
                     boolean on = toggleVoice(voiceKey(ctx.getSource()));
                     ctx.getSource().sendSuccess(() -> Component.literal(on
-                            ? "[Cora] Voice on: my replies go to the voice bridge as well as chat."
+                            ? "[Cora] Voice on: I will also speak my replies through the :8085 voice server."
                             : "[Cora] Voice off: chat only."), false);
                     return on ? 1 : 0;
                 }))
@@ -178,11 +178,9 @@ public final class CoraMuleBridge {
 
     private static void postVoice(Reply reply) {
         JsonObject body = new JsonObject();
-        body.addProperty("app_name", "forge_java_cora");
-        body.addProperty("category", "voice_reply");
-        body.addProperty("mood", reply.mood());
         body.addProperty("text", reply.text());
-        post(VOICE_FEED_URL, body.toString(), Duration.ofSeconds(2));
+        body.addProperty("mood", reply.mood());
+        post(VOICE_SPEAK_URL, body.toString(), Duration.ofSeconds(30));   // piper renders and plays the line before answering
     }
 
     // ------------------------------------------------------------------------------------------------ ideas

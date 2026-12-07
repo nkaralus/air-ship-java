@@ -3,6 +3,7 @@ package com.nkaralus.airship;
 import com.mojang.logging.LogUtils;
 import com.nkaralus.airship.cora.CoraMuleBridge;
 import com.nkaralus.airship.cora.CoraRegistry;
+import com.nkaralus.airship.cora.CoraServiceLauncher;
 import com.nkaralus.airship.entity.AirshipEntity;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.registry.ModCreativeTabs;
@@ -29,6 +30,9 @@ public class AirshipMod {
         ForgeTelemetryBridge.install(MOD_ID, AirshipEntity::activeShips);
         // The one /cora tree (chat, idea, voice, dock, follow, and the operator-only status / note of the telemetry bridge).
         NeoForge.EVENT_BUS.addListener(CoraMuleBridge::onRegisterCommands);
+        // Cora's :8082 brain and :8085 voice: health-checked (and started if missing) on a virtual thread; stopped with the JVM if we started them.
+        modEventBus.addListener((net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent e) ->
+                CoraServiceLauncher.install(net.neoforged.fml.loading.FMLPaths.GAMEDIR.get()));
         LOGGER.info("Airship mod initialized.");
     }
 }
