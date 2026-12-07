@@ -110,6 +110,10 @@ public class AirshipEntity extends Entity {
     private int lastVerticalTick = Integer.MIN_VALUE / 2;
     @Nullable
     private UUID pilotId;
+    private float forwardInput;
+    private int lastForwardTick = -100;
+    private float turnInput;
+    private int lastTurnTick = -100;
     private boolean dismountAllowed;
     private final Map<UUID, Vec3> seats = new LinkedHashMap<>();
 
@@ -454,6 +458,27 @@ public class AirshipEntity extends Entity {
         return getPilot();
     }
 
+    public void setPilotInput(float forward, float turn) {
+        this.forwardInput = Math.max(-1.0f, Math.min(1.0f, forward));
+        this.lastForwardTick = tickCount;
+        this.turnInput = Math.max(-1.0f, Math.min(1.0f, turn));
+        this.lastTurnTick = tickCount;
+    }
+
+    public void dismountPilot(Player pilot) {
+        dismountAllowed = true;
+        try {
+            pilot.stopRiding();
+            // Place safely on deck right behind the Helm (+Z in hull-local space)
+            double yawRad = Math.toRadians(getYRot());
+            double backX = -Math.sin(yawRad) * 1.2;
+            double backZ = Math.cos(yawRad) * 1.2;
+            pilot.teleportTo(getX() + backX, getY() + 1.1, getZ() + backZ);
+        } finally {
+            dismountAllowed = false;
+        }
+    }
+
     /** True while the ship itself is letting a rider go (leave-helm order, docking); a player's own Sneak must not dismount a pilot mid-flight. */
     public boolean isDismountAllowed() {
         return dismountAllowed;
@@ -487,10 +512,11 @@ public class AirshipEntity extends Entity {
             Player pilot = getPilot();
 
             if (pilot != null) {
-                float turn = -pilot.xxa * tier.turnDegreesPerTick();   // left input (xxa > 0) turns left = yaw decreases
+                float rawTurn = (tickCount - lastTurnTick <= ORDER_FRESH_TICKS) ? turnInput : pilot.xxa;
+                float turn = -rawTurn * tier.turnDegreesPerTick();   // left input (xxa > 0) turns left = yaw decreases
                 setYRot(getYRot() + turn);
 
-                double drive = pilot.zza;
+                double drive = (tickCount - lastForwardTick <= ORDER_FRESH_TICKS) ? forwardInput : pilot.zza;
                 if (drive < 0 && isCruising()) {
                     entityData.set(DATA_CRUISE, false);                // S brakes and cancels the standing cruise order
                 }

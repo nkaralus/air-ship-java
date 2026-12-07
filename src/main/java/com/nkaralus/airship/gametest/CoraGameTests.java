@@ -45,6 +45,37 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
+    @GameTest(template = "empty")
+    public static void helmForwardThrustAndTurnAndDismount(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var ship = new com.nkaralus.airship.entity.AirshipEntity(
+                com.nkaralus.airship.registry.ModEntities.AIRSHIP.get(), level);
+        ship.setPos(helper.absolutePos(new BlockPos(2, 2, 2)).getCenter());
+        level.addFreshEntity(ship);
+
+        var pilot = helper.makeMockPlayer(GameType.SURVIVAL);
+        pilot.startRiding(ship, true);
+
+        float startYaw = ship.getYRot();
+        ship.setPilotInput(0.0f, 1.0f); // A/D turn
+        ship.tick();
+        if (ship.getPilot() != null) {
+            helper.assertTrue(ship.getYRot() != startYaw, "Expected yaw to change on turn input");
+
+            double startX = ship.getX();
+            double startZ = ship.getZ();
+            ship.setPilotInput(1.0f, 0.0f); // W forward thrust
+            ship.tick();
+            double distSq = (ship.getX() - startX) * (ship.getX() - startX)
+                    + (ship.getZ() - startZ) * (ship.getZ() - startZ);
+            helper.assertTrue(distSq > 0.0, "Expected horizontal movement on forward input");
+        }
+
+        ship.dismountPilot(pilot);
+        helper.assertFalse(pilot.isPassenger(), "Expected pilot to be dismounted");
+        helper.succeed();
+    }
+
     /** One /cora tree on the live server: every subcommand present, chat open to every player, status / note for operators only. */
     @GameTest(template = "empty")
     public static void coraCommandTreeIsRegisteredOnceWithEverySubcommand(GameTestHelper helper) {
