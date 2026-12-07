@@ -34,7 +34,8 @@ public final class ClientInput {
     public static final KeyMapping CONTROLS = new KeyMapping("key.airship.controls", InputConstants.KEY_G, CATEGORY);
     public static final KeyMapping CAMERA = new KeyMapping("key.airship.camera", InputConstants.KEY_B, CATEGORY);
     public static final KeyMapping DESCEND = new KeyMapping("key.airship.descend", InputConstants.KEY_LCONTROL, CATEGORY);
-    public static final List<KeyMapping> KEYS = List.of(FIRE_CANNONS, FIRE_PORT, FIRE_STARBOARD, CRUISE, DOCK, CONTROLS, CAMERA, DESCEND);
+    public static final KeyMapping CORA_PTT = new KeyMapping("key.airship.cora_ptt", InputConstants.KEY_V, CATEGORY);
+    public static final List<KeyMapping> KEYS = List.of(FIRE_CANNONS, FIRE_PORT, FIRE_STARBOARD, CRUISE, DOCK, CONTROLS, CAMERA, DESCEND, CORA_PTT);
 
     /** Chase camera: 8 blocks behind the stern, 3.5 blocks up (see AirshipEntity#getEyeHeight and the distance event below). */
     private static boolean chase = true;

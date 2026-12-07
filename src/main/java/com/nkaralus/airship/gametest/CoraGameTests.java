@@ -76,6 +76,26 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
+    @GameTest(template = "empty")
+    public static void coraContextWindowAndActionRouterTest(GameTestHelper helper) {
+        var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
+        var bot = new CoraBotEntity(CoraRegistry.CORA_BOT.get(), helper.getLevel());
+
+        helper.assertTrue(
+                com.nkaralus.airship.cora.CoraActionRouter.normalizeMood("concerned") == CoraStateMachine.Mood.ALERT_WARNING,
+                "Expected concerned -> ALERT_WARNING");
+        helper.assertTrue(
+                com.nkaralus.airship.cora.CoraActionRouter.normalizeMood("thinking") == CoraStateMachine.Mood.FOCUSED_SCAN,
+                "Expected thinking -> FOCUSED_SCAN");
+
+        com.nkaralus.airship.cora.CoraActionRouter.routeAction("TASK_ADD", "Check hull", bot, ctx);
+        com.nkaralus.airship.cora.CoraActionRouter.routeAction("TASK_DONE", "T1", bot, ctx);
+        helper.assertTrue(ctx.active_tasks.size() == 1, "Expected 1 task");
+        helper.assertTrue("DONE".equals(ctx.active_tasks.get(0).status), "Expected T1 DONE");
+        helper.assertTrue(ctx.recent_actions.size() == 2, "Expected 2 recent_actions");
+        helper.succeed();
+    }
+
     /** One /cora tree on the live server: every subcommand present, chat open to every player, status / note for operators only. */
     @GameTest(template = "empty")
     public static void coraCommandTreeIsRegisteredOnceWithEverySubcommand(GameTestHelper helper) {
