@@ -69,6 +69,19 @@ public final class ShipAssemblyCore {
         return state.is(ModBlocks.LANDING_SLAB.get()) || state.is(ModBlocks.LANDING_CLAMP.get());
     }
 
+    /** True when a horizontal neighbour is a Landing Slab or Clamp: that block belongs to the pad / dock the hull rests on. */
+    private static boolean besideLandingBlock(Level level, BlockPos pos) {
+        for (Direction side : Direction.Plane.HORIZONTAL) {
+            if (isBoundary(level.getBlockState(pos.relative(side)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** No neighbour shape updates and no drops: a lantern or torch must not pop off while the hull around it is lifted out. */
+    public static final int QUIET_FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
+
     public static AssemblyResult captureStructure(Level level, BlockPos origin, int maxBlocks) {
         Set<BlockPos> visited = new HashSet<>();
         Queue<BlockPos> queue = new ArrayDeque<>();
@@ -124,6 +137,9 @@ public final class ShipAssemblyCore {
                 if (isTerrain(nextState)) {
                     continue;
                 }
+                if (dir == Direction.DOWN && besideLandingBlock(level, next)) {
+                    continue;                                      // the dock around a landing pad under the belly: never entered from above
+                }
                 visited.add(next);
                 queue.add(next);
             }
@@ -148,6 +164,6 @@ public final class ShipAssemblyCore {
         if (entity != null) {
             Clearable.tryClear(entity);
         }
-        level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+        level.setBlock(pos, Blocks.AIR.defaultBlockState(), QUIET_FLAGS);
     }
 }

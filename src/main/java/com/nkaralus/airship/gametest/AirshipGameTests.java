@@ -234,7 +234,7 @@ public class AirshipGameTests {
     @GameTest(template = EMPTY, timeoutTicks = 60)
     public static void kitItemDeploysTheShipAheadOfThePlayer(GameTestHelper helper) {
         Player player = helper.makeMockPlayer(GameType.CREATIVE);
-        Vec3 stand = helper.absoluteVec(new Vec3(24.5, HELM_Y, 6.5));
+        Vec3 stand = helper.absoluteVec(new Vec3(24.5, HELM_Y, 50.5));   // near the south edge: the 17-long fighter lands to the north, inside the volume
         player.moveTo(stand.x, stand.y, stand.z, 180.0f, 0.0f);          // yaw 180 = looking north
         player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(ModItems.FIGHTER_KIT.get()));
         InteractionResultHolder<ItemStack> result = ModItems.FIGHTER_KIT.get().use(helper.getLevel(), player, InteractionHand.MAIN_HAND);

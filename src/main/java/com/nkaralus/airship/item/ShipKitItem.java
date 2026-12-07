@@ -3,6 +3,7 @@ package com.nkaralus.airship.item;
 import com.nkaralus.airship.block.HelmBlock;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.ship.Blueprint;
+import com.nkaralus.airship.ship.ShipAssemblyCore;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -105,10 +106,10 @@ public class ShipKitItem extends Item {
                 return false;
             }
         }
-        // two passes: solid blocks first, so attached blocks (fences, chains) connect to what is already there
+        // placed quietly (no shape updates), so a lantern or torch set before its support does not pop off; the last pass settles the shapes
         for (Blueprint.Entry entry : blocks) {
             int[] r = turn(entry.x(), entry.z(), k);
-            level.setBlock(helm.offset(r[0], entry.y(), r[1]), entry.state().rotate(rotation), Block.UPDATE_CLIENTS);
+            level.setBlock(helm.offset(r[0], entry.y(), r[1]), entry.state().rotate(rotation), ShipAssemblyCore.QUIET_FLAGS);
         }
         level.setBlock(helm, ModBlocks.HELM.get().defaultBlockState().setValue(HelmBlock.FACING, heading), Block.UPDATE_CLIENTS);
         for (Blueprint.Entry entry : blocks) {                // settle fence / bars / chain connections now that every neighbour exists
@@ -116,7 +117,7 @@ public class ShipKitItem extends Item {
             BlockPos pos = helm.offset(r[0], entry.y(), r[1]);
             BlockState state = level.getBlockState(pos);
             BlockState updated = Block.updateFromNeighbourShapes(state, level, pos);
-            if (updated != state) {
+            if (updated != state && !updated.isAir()) {      // connect shapes only: a Bedrock-legal lantern on a slab must not vanish
                 level.setBlock(pos, updated, Block.UPDATE_CLIENTS);
             }
         }

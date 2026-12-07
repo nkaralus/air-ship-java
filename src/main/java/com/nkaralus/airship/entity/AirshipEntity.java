@@ -896,7 +896,7 @@ public class AirshipEntity extends Entity {
                 rz = tmp;
             }
             BlockPos pos = origin.offset(rx, voxel.dy(), rz);
-            level().setBlock(pos, voxel.state().rotate(rotation), Block.UPDATE_CLIENTS);
+            level().setBlock(pos, voxel.state().rotate(rotation), ShipAssemblyCore.QUIET_FLAGS);
             CompoundTag be = blockEntities.get(pack(voxel.dx(), voxel.dy(), voxel.dz()));
             if (be != null) {
                 BlockEntity entity = level().getBlockEntity(pos);
@@ -909,7 +909,7 @@ public class AirshipEntity extends Entity {
         for (BlockPos pos : placed) {                                      // settle fence / bars / chain / stair shapes now that every neighbour is back
             BlockState state = level().getBlockState(pos);
             BlockState updated = Block.updateFromNeighbourShapes(state, level(), pos);
-            if (updated != state) {
+            if (updated != state && !updated.isAir()) {                   // connect shapes only: never delete a block the ship carried
                 level().setBlock(pos, updated, Block.UPDATE_ALL);
             }
         }
