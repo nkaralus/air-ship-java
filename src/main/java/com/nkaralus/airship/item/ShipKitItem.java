@@ -28,6 +28,18 @@ public class ShipKitItem extends Item {
             this.halfLength = halfLength;
             this.balloonHeight = balloonHeight;
         }
+
+        public int halfWidth() {
+            return halfWidth;
+        }
+
+        public int halfLength() {
+            return halfLength;
+        }
+
+        public int balloonHeight() {
+            return balloonHeight;
+        }
     }
 
     private final ShipClass shipClass;

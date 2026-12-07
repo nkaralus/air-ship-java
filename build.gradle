@@ -28,6 +28,12 @@ neoForge {
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
         }
 
+        // Headless GameTest server (no window, no GUI): ./gradlew runGameTestServer
+        gameTestServer {
+            type = 'gameTestServer'
+            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        }
+
         data {
             data()
             programArguments.addAll '--mod', project.mod_id, '--all', '--output', file('src/generated/resources/').getAbsolutePath(), '--existing', file('src/main/resources/').getAbsolutePath()
@@ -70,6 +76,22 @@ tasks.withType(ProcessResources).configureEach {
     filesMatching(['META-INF/neoforge.mods.toml']) {
         expand replaceProperties
     }
+}
+
+// The headless GameTest server is not a dedicated server but still reads run/server.properties; an absent file logs a (harmless) ERROR + stack trace.
+tasks.matching { it.name == 'runGameTestServer' }.configureEach {
+    doFirst {
+        def props = file('run/server.properties')
+        if (!props.exists()) {
+            props.parentFile.mkdirs()
+            props.text = ''
+        }
+    }
+}
+
+// GameTest suites live in the main source set so runGameTestServer can see them, but they never ship in the release jar.
+tasks.named('jar') {
+    exclude 'com/nkaralus/airship/gametest/**'
 }
 
 tasks.withType(JavaCompile).configureEach {

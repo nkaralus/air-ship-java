@@ -1,10 +1,12 @@
 package com.nkaralus.airship;
 
 import com.mojang.logging.LogUtils;
+import com.nkaralus.airship.entity.AirshipEntity;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.registry.ModCreativeTabs;
 import com.nkaralus.airship.registry.ModEntities;
 import com.nkaralus.airship.registry.ModItems;
+import com.nkaralus.airship.telemetry.ForgeTelemetryBridge;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
 import org.slf4j.Logger;
@@ -19,6 +21,8 @@ public class AirshipMod {
         ModItems.ITEMS.register(modEventBus);
         ModEntities.ENTITIES.register(modEventBus);
         ModCreativeTabs.CREATIVE_MODE_TABS.register(modEventBus);
+        // Cora live telemetry: 1 s server-tick sampler + uncaught-exception reporter (dev environments only, see ForgeTelemetryBridge).
+        ForgeTelemetryBridge.install(MOD_ID, AirshipEntity::activeShips);
         LOGGER.info("Airship mod initialized.");
     }
 }

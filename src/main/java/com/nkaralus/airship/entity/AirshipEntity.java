@@ -3,6 +3,7 @@ package com.nkaralus.airship.entity;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.registry.ModEntities;
 import com.nkaralus.airship.ship.ShipAssemblyCore;
+import com.nkaralus.airship.telemetry.ForgeTelemetryBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
@@ -30,9 +31,13 @@ import net.minecraft.world.phys.Vec3;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Single rigid-grid airship entity storing a block palette and local (dx, dy, dz) voxel grid.
@@ -48,6 +53,13 @@ public class AirshipEntity extends Entity {
             SynchedEntityData.defineId(AirshipEntity.class, EntityDataSerializers.FLOAT);
 
     public record VoxelEntry(int dx, int dy, int dz, BlockState state) {}
+
+    /** Server-side ships currently in a level; read by the Cora telemetry bridge. */
+    private static final Set<AirshipEntity> ACTIVE_SHIPS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+    public static Collection<AirshipEntity> activeShips() {
+        return List.copyOf(ACTIVE_SHIPS);
+    }
 
     private List<VoxelEntry> cachedVoxels = List.of();
     private CompoundTag lastParsedTag = new CompoundTag();
@@ -104,7 +116,30 @@ public class AirshipEntity extends Entity {
     }
 
     @Override
+    public void onAddedToLevel() {
+        super.onAddedToLevel();
+        if (!level().isClientSide) {
+            ACTIVE_SHIPS.add(this);
+        }
+    }
+
+    @Override
+    public void onRemovedFromLevel() {
+        ACTIVE_SHIPS.remove(this);
+        super.onRemovedFromLevel();
+    }
+
+    @Override
     public void tick() {
+        try {
+            tickShip();
+        } catch (RuntimeException e) {
+            ForgeTelemetryBridge.report(e);   // the bridge records the summary; the crash itself is unchanged
+            throw e;
+        }
+    }
+
+    private void tickShip() {
         super.tick();
         Vec3 prevPos = position();
         float prevYaw = getYRot();
@@ -176,6 +211,10 @@ public class AirshipEntity extends Entity {
                     if (localY >= topY - 0.5 && localY <= topY + 0.35 && entity.getDeltaMovement().y <= 0.05) {
                         entity.setPos(entity.getX() + moveDelta.x, getY() + topY, entity.getZ() + moveDelta.z);
                         entity.setYRot(entity.getYRot() + yawDelta);
+                        Vec3 motion = entity.getDeltaMovement();
+                        if (motion.y < 0.0) {
+                            entity.setDeltaMovement(motion.x, 0.0, motion.z);   // standing on the deck: gravity must not build up and drop them through it
+                        }
                         entity.setOnGround(true);
                         entity.resetFallDistance();
                         break;
@@ -211,6 +250,7 @@ public class AirshipEntity extends Entity {
             return;
         }
         int quarterTurns = Math.floorMod(Math.round(getYRot() / 90.0f), 4);
+        setYRot(quarterTurns * 90.0f);                                              // docking snaps the heading to the nearest quarter turn
         BlockPos origin = blockPosition();
         for (VoxelEntry voxel : getVoxels()) {
             int rx = voxel.dx();
