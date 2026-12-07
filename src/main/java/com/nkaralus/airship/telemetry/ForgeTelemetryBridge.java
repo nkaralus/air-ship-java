@@ -1,9 +1,5 @@
 package com.nkaralus.airship.telemetry;
 
-import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.StringArgumentType;
-import net.minecraft.commands.CommandSourceStack;
-import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.Entity;
@@ -12,7 +8,6 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.common.NeoForge;
-import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
 import java.io.PrintWriter;
@@ -194,26 +189,27 @@ public final class ForgeTelemetryBridge {
         }
     }
 
-    // ------------------------------------------------------------------------------------------------ /cora command
+    // ------------------------------------------------------------------------------------------------ /cora status | note (registered by CoraMuleBridge)
 
-    @SubscribeEvent
-    public void onRegisterCommands(RegisterCommandsEvent event) {
-        CommandDispatcher<CommandSourceStack> dispatcher = event.getDispatcher();
-        dispatcher.register(Commands.literal("cora").requires(source -> source.hasPermission(2))
-                .then(Commands.literal("status").executes(ctx -> {
-                    String status;
-                    synchronized (lock) {
-                        status = lastStatus + (vehicleLines.isEmpty() ? "" : "\n" + vehicleLines.strip());
-                    }
-                    ctx.getSource().sendSuccess(() -> Component.literal("[cora] " + status), false);
-                    return 1;
-                }))
-                .then(Commands.literal("note").then(Commands.argument("text", StringArgumentType.greedyString()).executes(ctx -> {
-                    String note = StringArgumentType.getString(ctx, "text");
-                    sender.execute(() -> postNote(note));
-                    ctx.getSource().sendSuccess(() -> Component.literal("[cora] note queued"), false);
-                    return 1;
-                }))));
+    /** The last send result and the live vehicle lines, for {@code /cora status}. */
+    public static String statusText() {
+        ForgeTelemetryBridge bridge = instance;
+        if (bridge == null) {
+            return "telemetry bridge is off (production install, or -Dforge.cora.enabled=false)";
+        }
+        synchronized (bridge.lock) {
+            return bridge.lastStatus + (bridge.vehicleLines.isEmpty() ? "" : "\n" + bridge.vehicleLines.strip());
+        }
+    }
+
+    /** Queues a {@code /cora note}; false when the bridge is off. */
+    public static boolean queueNote(String note) {
+        ForgeTelemetryBridge bridge = instance;
+        if (bridge == null) {
+            return false;
+        }
+        bridge.sender.execute(() -> bridge.postNote(note));
+        return true;
     }
 
     /** A permanent note (cora_remember) for decisions an operator wants Cora to keep; unlike the telemetry page this IS stored. */
