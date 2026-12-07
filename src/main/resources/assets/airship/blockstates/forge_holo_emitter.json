@@ -1,0 +1,10 @@
+{
+  "variants": {
+    "active=false": {
+      "model": "airship:block/forge_holo_emitter"
+    },
+    "active=true": {
+      "model": "airship:block/forge_holo_emitter_active"
+    }
+  }
+}

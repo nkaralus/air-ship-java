@@ -17,6 +17,13 @@ public final class ClientSetup {
     public static void registerRenderers(EntityRenderersEvent.RegisterRenderers event) {
         event.registerEntityRenderer(ModEntities.AIRSHIP.get(), AirshipEntityRenderer::new);
         event.registerEntityRenderer(ModEntities.CANNONBALL.get(), NoopRenderer::new);
+        event.registerEntityRenderer(com.nkaralus.airship.cora.CoraRegistry.CORA_BOT.get(), CoraBotRenderer::new);
+        event.registerEntityRenderer(com.nkaralus.airship.cora.CoraRegistry.CORA_HOLOGRAM.get(), CoraHologramRenderer::new);
+    }
+
+    @SubscribeEvent
+    public static void registerLayers(EntityRenderersEvent.RegisterLayerDefinitions event) {
+        event.registerLayerDefinition(CoraBotModel.LAYER, CoraBotModel::createLayer);
     }
 
     @SubscribeEvent

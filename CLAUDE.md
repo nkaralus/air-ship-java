@@ -20,3 +20,7 @@ Every change MUST pass:
 - **Cannons:** a seated pilot fires with right-click on the ship, the `R` key (`key.airship.fire_cannons`) or left-click. The client only sends `FireCannonsPayload`; the server checks the seat and a 30-tick cooldown. Cannonballs never damage their own ship or its riders.
 - **Broadside:** each `CannonBlock` has a horizontal `FACING` (the muzzle side; the kits mount port = WEST, starboard = EAST). A ball leaves along that facing turned by the ship's yaw, lifted by the pilot's pitch (-10 to +30 degrees); the pilot's heading is ignored. Block states (not just blocks) are stored in the ship grid and rotated when docking.
 - **Recipes:** all 8 items have shaped recipes in `data/airship/recipe/` (kits chain: fighter -> corvette -> frigate); `everyAirshipItemHasASurvivalRecipe` checks they load.
+
+## Cora (companion)
+- `cora/CoraRegistry.java` registers `cora_bot` (drone), `cora_hologram` (docked form), `forge_holo_emitter` and `cora_drone` (the summon item). `CoraCompanions` owns the rules (one Cora per player; summon / dock / follow); `/cora spawn|dock|follow` and the Cora Drone Core call it. `CoraGameTests` drive the real commands.
+- Cora's textures are generated: run `python tools/gen_cora_textures.py` (deterministic) and never hand-edit `textures/entity/cora/*`, `block/forge_holo_emitter_*` or `item/cora_drone.png`. Its UV boxes must match `client/CoraBotModel.java`.

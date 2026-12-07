@@ -28,6 +28,8 @@ public final class ModCreativeTabs {
                         output.accept(ModItems.FIGHTER_KIT.get());
                         output.accept(ModItems.CORVETTE_KIT.get());
                         output.accept(ModItems.FRIGATE_KIT.get());
+                        output.accept(com.nkaralus.airship.cora.CoraRegistry.CORA_DRONE.get());
+                        output.accept(com.nkaralus.airship.cora.CoraRegistry.HOLO_EMITTER_ITEM.get());
                     })
                     .build());
 

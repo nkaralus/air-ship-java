@@ -931,7 +931,7 @@ public class AirshipGameTests {
     public static void everyAirshipItemHasASurvivalRecipe(GameTestHelper helper) {
         var manager = helper.getLevel().getServer().getRecipeManager();
         var registry = helper.getLevel().registryAccess();
-        String[] names = {"helm", "airship_cannon", "crew_seat", "landing_slab", "landing_clamp", "ship_telegraph", "assembler_wrench", "fighter_kit", "corvette_kit", "frigate_kit"};
+        String[] names = {"helm", "airship_cannon", "crew_seat", "landing_slab", "landing_clamp", "ship_telegraph", "assembler_wrench", "fighter_kit", "corvette_kit", "frigate_kit", "forge_holo_emitter", "cora_drone"};
         for (String name : names) {
             var id = ResourceLocation.fromNamespaceAndPath("airship", name);
             var holder = manager.byKey(id);

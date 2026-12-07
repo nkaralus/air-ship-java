@@ -12,7 +12,7 @@ import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.entity.player.Player;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 
 import java.net.URI;
@@ -37,7 +37,8 @@ import java.util.function.Consumer;
  *   <li>{@code /cora idea <thought>}: keep a thought in Cora's section of Mule ({@code :8765/api/cora/mind}, channel {@code thought}).</li>
  *   <li>{@code /cora voice}: toggles spoken replies for you; each reply is then also posted to Cora's context feed ({@code :8771}, category
  *       {@code voice_reply}) for the CPU voice bridge (faster-whisper + piper) on the host.</li>
- *   <li>{@code /cora dock} / {@code /cora follow}: hologram form at the emitter / drone form following you.</li>
+ *   <li>{@code /cora spawn}: wake your Cora as a drone beside you (or call her back).</li>
+ *   <li>{@code /cora dock} / {@code /cora follow}: snap the drone into the nearest Forge Holo Emitter as a hologram / fold it back into the drone.</li>
  *   <li>{@code /cora status} / {@code /cora note <text>} (operators only): the dev telemetry bridge.</li>
  * </ul>
  * Every call is localhost-only and asynchronous (virtual threads): nothing blocks the server tick, and an offline service is reported, never thrown.
@@ -55,8 +56,8 @@ public final class CoraMuleBridge {
             .connectTimeout(Duration.ofSeconds(3))
             .build();
 
-    /** The server's one companion (the state machine behind the drone and hologram forms). */
-    private static final CoraBotEntity COMPANION = new CoraBotEntity(Vec3.ZERO);
+    /** The last mood the brain chose (each player's own Cora also takes it when the reply arrives, see {@link #showMood}). */
+    private static final CoraStateMachine COMPANION = new CoraStateMachine();
     /** Players who asked for spoken replies. */
     private static final Set<UUID> VOICE_ON = ConcurrentHashMap.newKeySet();
 
@@ -65,7 +66,7 @@ public final class CoraMuleBridge {
 
     private CoraMuleBridge() {}
 
-    public static CoraBotEntity companion() {
+    public static CoraStateMachine companion() {
         return COMPANION;
     }
 
@@ -76,16 +77,9 @@ public final class CoraMuleBridge {
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(
             Commands.literal("cora")
-                .then(Commands.literal("dock").executes(ctx -> {
-                    COMPANION.getState().onEvent("cora_dock");
-                    ctx.getSource().sendSuccess(() -> Component.literal("[Cora] Docked in Hologram Form."), false);
-                    return 1;
-                }))
-                .then(Commands.literal("follow").executes(ctx -> {
-                    COMPANION.getState().onEvent("cora_follow");
-                    ctx.getSource().sendSuccess(() -> Component.literal("[Cora] Following in Drone Form."), false);
-                    return 1;
-                }))
+                .then(Commands.literal("spawn").executes(ctx -> companionCommand(ctx.getSource(), CoraCompanions::summon)))
+                .then(Commands.literal("dock").executes(ctx -> companionCommand(ctx.getSource(), CoraCompanions::dock)))
+                .then(Commands.literal("follow").executes(ctx -> companionCommand(ctx.getSource(), CoraCompanions::follow)))
                 .then(Commands.literal("voice").executes(ctx -> {
                     boolean on = toggleVoice(voiceKey(ctx.getSource()));
                     ctx.getSource().sendSuccess(() -> Component.literal(on
@@ -96,7 +90,7 @@ public final class CoraMuleBridge {
                 .then(Commands.literal("idea").then(Commands.argument("thought", StringArgumentType.greedyString()).executes(ctx -> {
                     String thought = StringArgumentType.getString(ctx, "thought");
                     CommandSourceStack src = ctx.getSource();
-                    COMPANION.getState().onEvent("cora_chat");
+                    COMPANION.onEvent("cora_chat");
                     saveIdea(thought).thenAccept(ok -> src.getServer().execute(() -> src.sendSuccess(() -> Component.literal(ok
                             ? "[Cora] Idea kept in my section of Mule RAG."
                             : "[Cora] Mule RAG is offline: the idea was NOT saved."), false)));
@@ -117,9 +111,12 @@ public final class CoraMuleBridge {
                     String msg = StringArgumentType.getString(ctx, "msg");
                     CommandSourceStack src = ctx.getSource();
                     boolean speak = VOICE_ON.contains(voiceKey(src));
-                    COMPANION.getState().onEvent("cora_chat");
+                    COMPANION.onEvent("cora_chat");
                     askCora(src.getServer(), msg, reply -> {
                         src.sendSuccess(() -> Component.literal("[Cora] " + reply.text()), false);
+                        if (src.getEntity() instanceof Player player) {
+                            showMood(player, reply.mood());            // her visor / hologram takes the reply's mood
+                        }
                         if (speak) {
                             postVoice(reply);
                         }
@@ -127,6 +124,39 @@ public final class CoraMuleBridge {
                     return 1;
                 }))
         );
+    }
+
+    // ------------------------------------------------------------------------------------------------ her body
+
+    private static int companionCommand(CommandSourceStack src, java.util.function.Function<Player, CoraCompanions.Result> action) {
+        if (!(src.getEntity() instanceof Player player)) {
+            src.sendFailure(Component.literal("[Cora] Only a player can do that: I follow a person, not a console."));
+            return 0;
+        }
+        CoraCompanions.Result result = action.apply(player);
+        if (result.ok()) {
+            src.sendSuccess(() -> Component.literal("[Cora] " + result.message()), false);
+        } else {
+            src.sendFailure(Component.literal("[Cora] " + result.message()));
+        }
+        return result.ok() ? 1 : 0;
+    }
+
+    private static void showMood(Player player, String mood) {
+        CoraStateMachine.Mood m;
+        try {
+            m = CoraStateMachine.Mood.valueOf(mood);
+        } catch (IllegalArgumentException e) {
+            return;
+        }
+        CoraBotEntity drone = CoraCompanions.findDrone(player.level(), player);
+        if (drone != null) {
+            drone.getState().setMood(m, 80);
+        }
+        CoraHologramEntity holo = CoraCompanions.findHologram(player.level(), player);
+        if (holo != null) {
+            holo.getState().setMood(m, 80);
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ voice
@@ -237,7 +267,7 @@ public final class CoraMuleBridge {
 
     private static void applyMood(String mood) {
         try {
-            COMPANION.getState().setMood(CoraStateMachine.Mood.valueOf(mood), 80);
+            COMPANION.setMood(CoraStateMachine.Mood.valueOf(mood), 80);
         } catch (IllegalArgumentException ignored) {
             // a mood the state machine does not know: keep the current one
         }

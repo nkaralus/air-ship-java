@@ -2,6 +2,7 @@ package com.nkaralus.airship;
 
 import com.mojang.logging.LogUtils;
 import com.nkaralus.airship.cora.CoraMuleBridge;
+import com.nkaralus.airship.cora.CoraRegistry;
 import com.nkaralus.airship.entity.AirshipEntity;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.registry.ModCreativeTabs;
@@ -19,6 +20,7 @@ public class AirshipMod {
     public static final Logger LOGGER = LogUtils.getLogger();
 
     public AirshipMod(IEventBus modEventBus) {
+        CoraRegistry.init(modEventBus);                       // loads Cora's entities, emitter and drone core into the registers below
         ModBlocks.BLOCKS.register(modEventBus);
         ModItems.ITEMS.register(modEventBus);
         ModEntities.ENTITIES.register(modEventBus);

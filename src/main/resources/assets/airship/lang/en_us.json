@@ -35,5 +35,9 @@
   "screen.airship.fire_port": "Fire Port",
   "screen.airship.fire_starboard": "Fire Starboard",
   "screen.airship.leave": "Leave Helm",
-  "screen.airship.level_hold": "Level Hold"
+  "screen.airship.level_hold": "Level Hold",
+  "entity.airship.cora_bot": "Cora",
+  "entity.airship.cora_hologram": "Cora (Hologram)",
+  "block.airship.forge_holo_emitter": "Forge Holo Emitter",
+  "item.airship.cora_drone": "Cora Drone Core"
 }
