@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "bedrock-forge": {
+      "command": "python",
+      "args": ["-m", "bedrock_forge_mcp.server"],
+      "env": {
+        "BEDROCK_FORGE_AI_FAMILY": "antigravity"
+      }
+    }
+  }
+}

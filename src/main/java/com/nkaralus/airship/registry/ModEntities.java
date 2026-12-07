@@ -2,6 +2,7 @@ package com.nkaralus.airship.registry;
 
 import com.nkaralus.airship.AirshipMod;
 import com.nkaralus.airship.entity.AirshipEntity;
+import com.nkaralus.airship.entity.CannonballEntity;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
@@ -18,6 +19,13 @@ public final class ModEntities {
                     .clientTrackingRange(16)
                     .updateInterval(1)
                     .build("airship"));
+
+    public static final DeferredHolder<EntityType<?>, EntityType<CannonballEntity>> CANNONBALL =
+            ENTITIES.register("cannonball", () -> EntityType.Builder.<CannonballEntity>of(CannonballEntity::new, MobCategory.MISC)
+                    .sized(0.4f, 0.4f)
+                    .clientTrackingRange(8)
+                    .updateInterval(1)
+                    .build("cannonball"));
 
     private ModEntities() {}
 }
