@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "BBB",
+    "PHP",
+    "TCT"
+  ],
+  "key": {
+    "B": { "item": "airship:balloon_block" },
+    "P": { "tag": "minecraft:planks" },
+    "H": { "item": "airship:helm" },
+    "T": { "item": "airship:steam_thruster" },
+    "C": { "item": "airship:cannon" }
+  },
+  "result": {
+    "id": "airship:fighter_kit",
+    "count": 1
+  }
+}

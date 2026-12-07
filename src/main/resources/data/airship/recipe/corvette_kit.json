@@ -1,0 +1,30 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "BBB",
+    "CHC",
+    "TFT"
+  ],
+  "key": {
+    "B": {
+      "item": "airship:balloon_block"
+    },
+    "C": {
+      "item": "airship:cannon"
+    },
+    "H": {
+      "item": "airship:helm"
+    },
+    "T": {
+      "item": "airship:steam_thruster"
+    },
+    "F": {
+      "item": "airship:fighter_kit"
+    }
+  },
+  "result": {
+    "id": "airship:corvette_kit",
+    "count": 1
+  }
+}

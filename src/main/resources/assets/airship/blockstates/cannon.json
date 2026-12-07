@@ -1,7 +1,19 @@
 {
   "variants": {
-    "": {
+    "facing=north": {
       "model": "airship:block/cannon"
+    },
+    "facing=east": {
+      "model": "airship:block/cannon",
+      "y": 90
+    },
+    "facing=south": {
+      "model": "airship:block/cannon",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "airship:block/cannon",
+      "y": 270
     }
   }
 }

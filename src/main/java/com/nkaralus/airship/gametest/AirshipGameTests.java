@@ -2,6 +2,7 @@ package com.nkaralus.airship.gametest;
 
 import com.nkaralus.airship.AirshipMod;
 import com.nkaralus.airship.entity.AirshipEntity;
+import com.nkaralus.airship.block.CannonBlock;
 import com.nkaralus.airship.entity.CannonballEntity;
 import com.nkaralus.airship.item.ShipKitItem.ShipClass;
 import com.nkaralus.airship.registry.ModBlocks;
@@ -449,20 +450,32 @@ public class AirshipGameTests {
         }
     }
 
-    @GameTest(template = EMPTY, timeoutTicks = 120)
-    public static void cannonFireLeavesShipWithoutDamagingIt(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 8);
+    private static void wallX(GameTestHelper helper, int xRel, int centerZ, int y) {
+        for (int z = centerZ - 5; z <= centerZ + 5; z++) {
+            for (int dy = -3; dy <= 3; dy++) {
+                helper.setBlock(new BlockPos(xRel, y + dy, z), Blocks.STONE);
+            }
+        }
+    }
+
+    /** Fires a hovering fighter's broadside at the given hull yaw and pilot pitch, and checks both balls fly out sideways (port and starboard) with zero self-damage. */
+    private static void broadside(GameTestHelper helper, float yaw, float pitch, double starX, double starZ) {
+        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 24);
         AirshipEntity ship = activateHelm(helper, rig);
         rig.player().stopRiding();                                    // no pilot: the ship hangs still on its balloon lift
+        ship.setYRot(yaw);
         Player gunner = helper.makeMockPlayer(GameType.CREATIVE);
         Vec3 stand = ship.position().add(0.0, 0.0, -2.0);
-        gunner.moveTo(stand.x, stand.y, stand.z, 0.0f, 0.0f);         // yaw 0 / pitch 0: looks due south, level
-        wall(helper, 30, 24, DECK_Y);
+        gunner.moveTo(stand.x, stand.y, stand.z, 0.0f, pitch);        // always looks due south: the aim heading must not matter, only the pitch
+        wall(helper, 4, 24, DECK_Y);
+        wall(helper, 44, 24, DECK_Y);
+        wallX(helper, 4, 24, DECK_Y);
+        wallX(helper, 44, 24, DECK_Y);
 
         AtomicInteger shipDamageChecks = new AtomicInteger();
         Consumer<EntityInvulnerabilityCheckEvent> spy = event -> {
             if (event.getEntity() == ship) {
-                shipDamageChecks.incrementAndGet();                   // anything that tried to hurt the ship
+                shipDamageChecks.incrementAndGet();
             }
         };
         NeoForge.EVENT_BUS.addListener(spy);
@@ -471,20 +484,31 @@ public class AirshipGameTests {
         List<CannonballEntity> fired = new ArrayList<>();
         helper.startSequence()
                 .thenExecute(() -> {
-                    helper.assertTrue(helper.getLevel().getEntitiesOfClass(CannonballEntity.class, helper.getBounds()).isEmpty(), "cannonballs existed before firing");
-                    ship.fireCannons(gunner);
-                    fired.addAll(helper.getLevel().getEntitiesOfClass(CannonballEntity.class, helper.getBounds()));
+                    helper.assertTrue(balls(helper).isEmpty(), "cannonballs existed before firing");
+                    helper.assertTrue(ship.fireCannons(gunner) == 2, "expected 2 cannons to fire");
+                    fired.addAll(balls(helper));
                     helper.assertTrue(fired.size() == 2, "firing 2 ship cannons spawned " + fired.size() + " CannonballEntity");
                     for (CannonballEntity ball : fired) {
                         helper.assertTrue(ball.getOwner() == ship, "cannonball is not owned by the firing ship");
+                        Vec3 out = ball.position().subtract(ship.position());
+                        double side = out.x * starX + out.z * starZ;   // + = starboard, - = port
+                        double along = Math.abs(out.x * starZ - out.z * starX);
+                        helper.assertTrue(Math.abs(side) > 2.0, "cannonball is not out on a broadside: " + out);
+                        helper.assertTrue(along < 0.1, "cannonball spawned fore or aft of its cannon (it must leave sideways): " + out);
                     }
+                    helper.assertTrue(fired.stream().anyMatch(b -> (b.position().subtract(ship.position())).dot(new Vec3(starX, 0, starZ)) > 0), "no starboard shot");
+                    helper.assertTrue(fired.stream().anyMatch(b -> (b.position().subtract(ship.position())).dot(new Vec3(starX, 0, starZ)) < 0), "no port shot");
                 })
                 .thenExecuteAfter(2, () -> {
                     for (CannonballEntity ball : fired) {
                         helper.assertTrue(ball.isAlive(), "cannonball died at the muzzle (hit its own ship?)");
-                        double ahead = ball.getZ() - ship.getZ();
-                        helper.assertTrue(ahead > 3.6, String.format("cannonball only %.2f blocks ahead of the ship centre after 2 ticks: not clear of the hull", ahead));
-                        helper.assertTrue(ball.getBoundingBox().inflate(0.0).intersects(ship.getBoundingBox()) == false, "cannonball still overlaps the ship");
+                        Vec3 out = ball.position().subtract(ship.position());
+                        helper.assertTrue(Math.abs(out.x * starX + out.z * starZ) > 3.6, "cannonball not clear of the hull after 2 ticks: " + out);
+                        helper.assertTrue(Math.abs(out.x * starZ - out.z * starX) < 1.0, "cannonball veered off its broadside line: " + out);
+                        helper.assertTrue(!ball.getBoundingBox().intersects(ship.getBoundingBox()), "cannonball still overlaps the ship");
+                        if (pitch < -1.0f) {
+                            helper.assertTrue(ball.getDeltaMovement().y > 0.1, "aiming up did not lift the shot: " + ball.getDeltaMovement());
+                        }
                     }
                     helper.assertTrue(ship.isAlive() && ship.getVoxels().size() == voxels, "ship was damaged while its cannons fired");
                 })
@@ -495,9 +519,51 @@ public class AirshipGameTests {
                     helper.assertTrue(ship.isAlive() && !ship.isRemoved(), "owning AirshipEntity was destroyed");
                     helper.assertTrue(ship.getVoxels().size() == voxels, "ship lost hull blocks: " + ship.getVoxels().size() + " of " + voxels);
                     helper.assertTrue(ship.position().distanceTo(shipPos) < 0.05, "the ship was shoved by its own cannon fire: " + ship.position().subtract(shipPos));
-                    helper.assertTrue(!helper.getBlockState(new BlockPos(24, DECK_Y, 30)).isAir(), "the target wall vanished: the balls never reached it");
                 })
                 .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 160)
+    public static void cannonsFireBroadsideAtYawZero(GameTestHelper helper) {
+        broadside(helper, 0.0f, 0.0f, 1.0, 0.0);      // yaw 0: bow north, starboard = east (+X), port = west (-X)
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 160)
+    public static void cannonsFireBroadsideAtYawNinetyFollowingTheHull(GameTestHelper helper) {
+        broadside(helper, 90.0f, 0.0f, 0.0, 1.0);     // yaw 90: bow east, starboard = south (+Z), port = north (-Z)
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 160)
+    public static void pilotPitchElevatesTheBroadside(GameTestHelper helper) {
+        broadside(helper, 0.0f, -20.0f, 1.0, 0.0);    // looking 20 degrees up lobs both shots upward
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 40)
+    public static void cannonFacingSurvivesCaptureAndDocking(GameTestHelper helper) {
+        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 24);
+        AirshipEntity ship = activateHelm(helper, rig);
+        java.util.Set<Direction> faces = new java.util.HashSet<>();
+        for (AirshipEntity.VoxelEntry v : ship.getVoxels()) {
+            if (v.state().is(ModBlocks.CANNON.get())) {
+                faces.add(v.state().getValue(CannonBlock.FACING));
+            }
+        }
+        helper.assertTrue(faces.equals(java.util.Set.of(Direction.WEST, Direction.EAST)), "captured cannon facings were " + faces + ", expected port WEST and starboard EAST");
+        ship.setYRot(90.0f);
+        ship.dockToWorld();
+        java.util.Set<Direction> docked = new java.util.HashSet<>();
+        for (int x = 0; x < 48; x++) {
+            for (int z = 0; z < 56; z++) {
+                for (int y = DECK_Y - 2; y <= DECK_Y + 4; y++) {
+                    var st = helper.getBlockState(new BlockPos(x, y, z));
+                    if (st.is(ModBlocks.CANNON.get())) {
+                        docked.add(st.getValue(CannonBlock.FACING));
+                    }
+                }
+            }
+        }
+        helper.assertTrue(docked.equals(java.util.Set.of(Direction.NORTH, Direction.SOUTH)), "after a quarter-turn dock the cannons faced " + docked + ", expected NORTH and SOUTH");
+        helper.succeed();
     }
 
     // ------------------------------------------------------------------------------------------------ 5b. player-triggered cannon firing
@@ -558,6 +624,27 @@ public class AirshipGameTests {
                     helper.assertTrue(ship.position().distanceTo(shipPos) < 0.05, "the ship was shoved by its own cannon fire");
                 })
                 .thenSucceed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ 5c. survival recipes
+
+    @GameTest(template = EMPTY, timeoutTicks = 20)
+    public static void everyAirshipItemHasASurvivalRecipe(GameTestHelper helper) {
+        var manager = helper.getLevel().getServer().getRecipeManager();
+        var registry = helper.getLevel().registryAccess();
+        String[] names = {"helm", "balloon_block", "steam_thruster", "cannon", "assembler_wrench", "fighter_kit", "corvette_kit", "frigate_kit"};
+        for (String name : names) {
+            var id = net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("airship", name);
+            var holder = manager.byKey(id);
+            helper.assertTrue(holder.isPresent(), "no loaded recipe airship:" + name + " (bad JSON or wrong data/airship/recipe path)");
+            var recipe = holder.get().value();
+            helper.assertTrue(recipe.getType() == net.minecraft.world.item.crafting.RecipeType.CRAFTING, name + " is not a crafting-table recipe");
+            var result = recipe.getResultItem(registry);
+            helper.assertTrue(!result.isEmpty() && net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(result.getItem()).equals(id),
+                    name + " recipe yields " + result + " instead of airship:" + name);
+            helper.assertTrue(recipe.getIngredients().stream().filter(i -> !i.isEmpty()).count() >= 4, name + " needs at least 4 real ingredients (blank grid cells are fine)");
+        }
+        helper.succeed();
     }
 
     // ------------------------------------------------------------------------------------------------ 6. docking

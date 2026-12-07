@@ -1,7 +1,9 @@
 package com.nkaralus.airship.item;
 
+import com.nkaralus.airship.block.CannonBlock;
 import com.nkaralus.airship.registry.ModBlocks;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResultHolder;
@@ -93,8 +95,8 @@ public class ShipKitItem extends Item {
         }
 
         // Broadside cannons
-        level.setBlock(center.offset(-hw, 1, 0), ModBlocks.CANNON.get().defaultBlockState(), Block.UPDATE_ALL);
-        level.setBlock(center.offset(hw, 1, 0), ModBlocks.CANNON.get().defaultBlockState(), Block.UPDATE_ALL);
+        level.setBlock(center.offset(-hw, 1, 0), ModBlocks.CANNON.get().defaultBlockState().setValue(CannonBlock.FACING, Direction.WEST), Block.UPDATE_ALL);
+        level.setBlock(center.offset(hw, 1, 0), ModBlocks.CANNON.get().defaultBlockState().setValue(CannonBlock.FACING, Direction.EAST), Block.UPDATE_ALL);
 
         // Balloon envelope above
         for (int dx = -hw; dx <= hw; dx++) {

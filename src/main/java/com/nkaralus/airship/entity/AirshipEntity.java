@@ -1,15 +1,18 @@
 package com.nkaralus.airship.entity;
 
+import com.nkaralus.airship.block.CannonBlock;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.registry.ModEntities;
 import com.nkaralus.airship.ship.ShipAssemblyCore;
 import com.nkaralus.airship.ship.ShipTuning;
 import com.nkaralus.airship.telemetry.ForgeTelemetryBridge;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.syncher.EntityDataAccessor;
@@ -30,6 +33,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -84,17 +88,13 @@ public class AirshipEntity extends Entity {
         ship.balloonCount = result.balloonBlocks();
         ship.thrusterCount = result.thrusterBlocks();
 
-        Map<Block, Integer> paletteMap = new LinkedHashMap<>();
+        Map<BlockState, Integer> paletteMap = new LinkedHashMap<>();
         ListTag paletteTag = new ListTag();
         List<Integer> packedVoxels = new ArrayList<>(result.blocks().size() * 4);
 
         for (ShipAssemblyCore.CapturedBlock block : result.blocks()) {
-            Block b = block.state().getBlock();
-            int paletteIdx = paletteMap.computeIfAbsent(b, key -> {
-                CompoundTag entry = new CompoundTag();
-                ResourceLocation id = BuiltInRegistries.BLOCK.getKey(key);
-                entry.putString("id", id.toString());
-                paletteTag.add(entry);
+            int paletteIdx = paletteMap.computeIfAbsent(block.state(), key -> {
+                paletteTag.add(NbtUtils.writeBlockState(key));      // {Name, Properties}
                 return paletteTag.size() - 1;
             });
             packedVoxels.add(block.dx());
@@ -233,7 +233,15 @@ public class AirshipEntity extends Entity {
         }
     }
 
-    /** Fires every mounted cannon along the gunner's look direction and returns how many fired. No seat or cooldown check: see {@link #fireCannonsFrom}. */
+    /** Elevation (degrees) the pilot's aim can add to a broadside: a little depression, a lot of lift for lobbing at targets above the deck. */
+    public static final float MIN_ELEVATION_DEGREES = -10.0f;
+    public static final float MAX_ELEVATION_DEGREES = 30.0f;
+
+    /**
+     * Fires every mounted cannon broadside and returns how many fired. Each ball leaves along that cannon's outward {@link CannonBlock#FACING} (port or
+     * starboard of the hull, turned with the ship's current yaw), raised or lowered by the pilot's vertical aim. The pilot's heading does not matter,
+     * only their pitch. No seat or cooldown check: see {@link #fireCannonsFrom}.
+     */
     public int fireCannons(Player gunner) {
         if (level().isClientSide) {
             return 0;
@@ -242,18 +250,24 @@ public class AirshipEntity extends Entity {
         double yawRad = Math.toRadians(getYRot());
         double cos = Math.cos(yawRad);
         double sin = Math.sin(yawRad);
-        Vec3 look = gunner.getLookAngle();
+        double elevation = Math.toRadians(Mth.clamp(-gunner.getXRot(), MIN_ELEVATION_DEGREES, MAX_ELEVATION_DEGREES));   // looking up = negative pitch
+        double flat = Math.cos(elevation);
+        double lift = Math.sin(elevation);
 
         for (VoxelEntry voxel : getVoxels()) {
             if (voxel.state().is(ModBlocks.CANNON.get())) {
-                double wx = getX() + voxel.dx() * cos - voxel.dz() * sin;
+                Direction side = voxel.state().hasProperty(CannonBlock.FACING) ? voxel.state().getValue(CannonBlock.FACING) : Direction.NORTH;
+                // hull-local outward direction -> world, with the same yaw transform as the voxels themselves
+                double hx = side.getStepX() * cos - side.getStepZ() * sin;
+                double hz = side.getStepX() * sin + side.getStepZ() * cos;
+                double wx = getX() + voxel.dx() * cos - voxel.dz() * sin + hx * 1.2;
                 double wy = getY() + voxel.dy() + 0.5;
-                double wz = getZ() + voxel.dx() * sin + voxel.dz() * cos;
-                CannonballEntity ball = new CannonballEntity(level(), wx + look.x * 1.2, wy, wz + look.z * 1.2, this);
-                ball.shoot(look.x, look.y, look.z, 2.4f, 0.5f);
+                double wz = getZ() + voxel.dx() * sin + voxel.dz() * cos + hz * 1.2;
+                CannonballEntity ball = new CannonballEntity(level(), wx, wy, wz, this);
+                ball.shoot(hx * flat, lift, hz * flat, 2.4f, 0.5f);
                 level().addFreshEntity(ball);
                 fired++;
-                blast(wx + look.x * 1.2, wy, wz + look.z * 1.2);
+                blast(wx, wy, wz);
             }
         }
         return fired;
@@ -303,7 +317,7 @@ public class AirshipEntity extends Entity {
                 rx = -rz;
                 rz = tmp;
             }
-            level().setBlock(origin.offset(rx, voxel.dy(), rz), voxel.state(), Block.UPDATE_ALL);
+            level().setBlock(origin.offset(rx, voxel.dy(), rz), voxel.state().rotate(Rotation.values()[quarterTurns]), Block.UPDATE_ALL);
         }
         ejectPassengers();
         discard();
@@ -381,9 +395,14 @@ public class AirshipEntity extends Entity {
         ListTag paletteTag = tag.getList("Palette", Tag.TAG_COMPOUND);
         List<BlockState> palette = new ArrayList<>(paletteTag.size());
         for (int i = 0; i < paletteTag.size(); i++) {
-            ResourceLocation id = ResourceLocation.tryParse(paletteTag.getCompound(i).getString("id"));
-            Block block = id != null ? BuiltInRegistries.BLOCK.get(id) : Blocks.OAK_PLANKS;
-            palette.add(block.defaultBlockState());
+            CompoundTag entry = paletteTag.getCompound(i);
+            if (entry.contains("Name", Tag.TAG_STRING)) {
+                palette.add(NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), entry));
+            } else {                                                  // grids saved before block states were kept: just the block id
+                ResourceLocation id = ResourceLocation.tryParse(entry.getString("id"));
+                Block block = id != null ? BuiltInRegistries.BLOCK.get(id) : Blocks.OAK_PLANKS;
+                palette.add(block.defaultBlockState());
+            }
         }
         int[] raw = tag.getIntArray("Voxels");
         List<VoxelEntry> result = new ArrayList<>(raw.length / 4);

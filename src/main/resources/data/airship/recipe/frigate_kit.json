@@ -1,0 +1,33 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "CBC",
+    "TFT",
+    "IDI"
+  ],
+  "key": {
+    "B": {
+      "item": "airship:balloon_block"
+    },
+    "C": {
+      "item": "airship:cannon"
+    },
+    "T": {
+      "item": "airship:steam_thruster"
+    },
+    "F": {
+      "item": "airship:corvette_kit"
+    },
+    "I": {
+      "item": "minecraft:iron_block"
+    },
+    "D": {
+      "item": "minecraft:diamond"
+    }
+  },
+  "result": {
+    "id": "airship:frigate_kit",
+    "count": 1
+  }
+}
