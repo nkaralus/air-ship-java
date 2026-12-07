@@ -939,6 +939,7 @@ public class AirshipEntity extends Entity {
         for (VoxelEntry v : g.voxels) {
             byCell.put(pack(v.dx(), v.dy(), v.dz()), v);
         }
+        Integer insideCell = null;                                        // a voxel the eye is already inside (clipped into a barrel on the moving deck)
         for (double t = 0.0; t <= 6.0; t += 0.05) {
             Vec3 p = eye.add(look.scale(t)).subtract(position());
             double lx = p.x * cos + p.z * sin;
@@ -946,7 +947,15 @@ public class AirshipEntity extends Entity {
             int ix = Mth.floor(lx + 0.5);
             int iz = Mth.floor(lz + 0.5);
             int iy = Mth.floor(p.y);
-            VoxelEntry voxel = byCell.get(pack(ix, iy, iz));
+            int key = pack(ix, iy, iz);
+            if (t == 0.0) {
+                insideCell = key;
+            }
+            if (insideCell != null && key == insideCell) {
+                continue;                                                 // never the block you are standing in: look past it
+            }
+            insideCell = null;
+            VoxelEntry voxel = byCell.get(key);
             if (voxel != null) {
                 for (AABB box : g.collision.getOrDefault(pack(ix, iy, iz), List.of())) {
                     if (lx >= ix - 0.5 + box.minX && lx <= ix - 0.5 + box.maxX && p.y >= iy + box.minY && p.y <= iy + box.maxY
