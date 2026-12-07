@@ -3,6 +3,8 @@
   "block.airship.helm": "Airship Helm",
   "block.airship.balloon_block": "Balloon Block",
   "block.airship.steam_thruster": "Steam Thruster",
-  "item.airship.ship_assembler_wrench": "Ship Assembler Wrench",
-  "message.airship.assembly_scan": "Scanned airship: %s blocks (%s balloons, %s thrusters)"
+  "block.airship.cannon": "Ship Cannon",
+  "item.airship.assembler_wrench": "Assembler Wrench",
+  "entity.airship.airship": "Airship",
+  "message.airship.assembled": "Assembled airship: %s blocks (%s balloons, %s thrusters, %s cannons)"
 }

@@ -2,6 +2,7 @@ package com.nkaralus.airship;
 
 import com.mojang.logging.LogUtils;
 import com.nkaralus.airship.registry.ModBlocks;
+import com.nkaralus.airship.registry.ModEntities;
 import com.nkaralus.airship.registry.ModItems;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
@@ -25,18 +26,20 @@ public class AirshipMod {
             CREATIVE_MODE_TABS.register("airship_tab", () -> CreativeModeTab.builder()
                     .title(Component.translatable("itemGroup.airship"))
                     .withTabsBefore(CreativeModeTabs.COMBAT)
-                    .icon(() -> ModItems.SHIP_ASSEMBLER_WRENCH.get().getDefaultInstance())
+                    .icon(() -> ModItems.ASSEMBLER_WRENCH.get().getDefaultInstance())
                     .displayItems((parameters, output) -> {
                         output.accept(ModItems.HELM.get());
                         output.accept(ModItems.BALLOON_BLOCK.get());
                         output.accept(ModItems.STEAM_THRUSTER.get());
-                        output.accept(ModItems.SHIP_ASSEMBLER_WRENCH.get());
+                        output.accept(ModItems.CANNON.get());
+                        output.accept(ModItems.ASSEMBLER_WRENCH.get());
                     })
                     .build());
 
     public AirshipMod(IEventBus modEventBus) {
         ModBlocks.BLOCKS.register(modEventBus);
         ModItems.ITEMS.register(modEventBus);
+        ModEntities.ENTITIES.register(modEventBus);
         CREATIVE_MODE_TABS.register(modEventBus);
         LOGGER.info("Airship mod initialized.");
     }

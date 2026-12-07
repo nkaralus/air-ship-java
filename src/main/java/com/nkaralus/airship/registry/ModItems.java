@@ -1,7 +1,7 @@
 package com.nkaralus.airship.registry;
 
 import com.nkaralus.airship.AirshipMod;
-import com.nkaralus.airship.item.ShipAssemblerWrenchItem;
+import com.nkaralus.airship.item.AssemblerWrenchItem;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.neoforged.neoforge.registries.DeferredItem;
@@ -19,8 +19,11 @@ public final class ModItems {
     public static final DeferredItem<BlockItem> STEAM_THRUSTER =
             ITEMS.registerSimpleBlockItem("steam_thruster", ModBlocks.STEAM_THRUSTER);
 
-    public static final DeferredItem<Item> SHIP_ASSEMBLER_WRENCH =
-            ITEMS.register("ship_assembler_wrench", () -> new ShipAssemblerWrenchItem(new Item.Properties().stacksTo(1)));
+    public static final DeferredItem<BlockItem> CANNON =
+            ITEMS.registerSimpleBlockItem("cannon", ModBlocks.CANNON);
+
+    public static final DeferredItem<Item> ASSEMBLER_WRENCH =
+            ITEMS.register("assembler_wrench", () -> new AssemblerWrenchItem(new Item.Properties().stacksTo(1)));
 
     private ModItems() {}
 }

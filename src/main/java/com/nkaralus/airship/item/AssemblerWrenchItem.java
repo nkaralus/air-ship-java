@@ -1,5 +1,6 @@
 package com.nkaralus.airship.item;
 
+import com.nkaralus.airship.entity.AirshipEntity;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.ship.ShipAssemblyCore;
 import net.minecraft.core.BlockPos;
@@ -11,8 +12,8 @@ import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 
-public class ShipAssemblerWrenchItem extends Item {
-    public ShipAssemblerWrenchItem(Properties properties) {
+public class AssemblerWrenchItem extends Item {
+    public AssemblerWrenchItem(Properties properties) {
         super(properties);
     }
 
@@ -28,13 +29,15 @@ public class ShipAssemblerWrenchItem extends Item {
         }
 
         if (!level.isClientSide && player != null) {
-            ShipAssemblyCore.AssemblySummary summary = ShipAssemblyCore.scanStructure(level, pos, 512);
+            ShipAssemblyCore.AssemblyResult result = ShipAssemblyCore.captureStructure(level, pos, 3000);
+            AirshipEntity.assembleFromWorld(level, pos, result);
             player.displayClientMessage(
                     Component.translatable(
-                            "message.airship.assembly_scan",
-                            summary.totalBlocks(),
-                            summary.balloonBlocks(),
-                            summary.thrusterBlocks()
+                            "message.airship.assembled",
+                            result.blocks().size(),
+                            result.balloonBlocks(),
+                            result.thrusterBlocks(),
+                            result.cannonBlocks()
                     ),
                     true
             );

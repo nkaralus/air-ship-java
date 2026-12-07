@@ -36,5 +36,14 @@ public final class ModBlocks {
                     .sound(SoundType.METAL)
     );
 
+    public static final DeferredBlock<Block> CANNON = BLOCKS.registerSimpleBlock(
+            "cannon",
+            BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.METAL)
+                    .strength(4.0f)
+                    .requiresCorrectToolForDrops()
+                    .sound(SoundType.METAL)
+    );
+
     private ModBlocks() {}
 }
