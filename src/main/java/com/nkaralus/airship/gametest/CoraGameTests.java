@@ -73,6 +73,16 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
+    /** /cora idea writes to Cora's own Mule section with its {channel, body, source, importance} contract, never to the engineering notes. */
+    @GameTest(template = "empty")
+    public static void coraIdeaUsesTheCoraMindContract(GameTestHelper helper) {
+        helper.assertTrue(CoraMuleBridge.CORA_MIND_URL.endsWith("/api/cora/mind"), "ideas go to " + CoraMuleBridge.CORA_MIND_URL);
+        var body = com.google.gson.JsonParser.parseString(CoraMuleBridge.ideaPayload("a \"quoted\" sky dock")).getAsJsonObject();
+        helper.assertTrue(body.get("channel").getAsString().equals("thought") && body.get("body").getAsString().equals("a \"quoted\" sky dock")
+                && body.has("source") && body.has("importance") && body.size() == 4, "idea payload " + body);
+        helper.succeed();
+    }
+
     @GameTest(template = "empty")
     public static void coraVoiceTogglesPerPlayer(GameTestHelper helper) {
         UUID a = UUID.randomUUID();

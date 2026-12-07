@@ -34,7 +34,7 @@ import java.util.function.Consumer;
  * The one {@code /cora} command tree, registered once from {@link #onRegisterCommands}:
  * <ul>
  *   <li>{@code /cora <msg>}: ask the Qwen 3B slot brain on {@code :8082} (mule-protocol JSON slot frame); the reply text is shown and its mood applied.</li>
- *   <li>{@code /cora idea <thought>}: keep a thought in Mule RAG ({@code :8765/api/notes}, tag {@code cora-mind}).</li>
+ *   <li>{@code /cora idea <thought>}: keep a thought in Cora's section of Mule ({@code :8765/api/cora/mind}, channel {@code thought}).</li>
  *   <li>{@code /cora voice}: toggles spoken replies for you; each reply is then also posted to Cora's context feed ({@code :8771}, category
  *       {@code voice_reply}) for the CPU voice bridge (faster-whisper + piper) on the host.</li>
  *   <li>{@code /cora dock} / {@code /cora follow}: hologram form at the emitter / drone form following you.</li>
@@ -45,9 +45,9 @@ import java.util.function.Consumer;
  */
 public final class CoraMuleBridge {
     public static final String BRAIN_URL = System.getProperty("forge.cora.brain", "http://127.0.0.1:8082/v1/chat/completions");
-    public static final String RAG_NOTES_URL = System.getProperty("forge.cora.rag", "http://127.0.0.1:8765") + "/api/notes";
+    /** Cora's own section of Mule (table cora_entries), never the engineering notes written through /api/write. */
+    public static final String CORA_MIND_URL = System.getProperty("forge.cora.rag", "http://127.0.0.1:8765") + "/api/cora/mind";
     public static final String VOICE_FEED_URL = System.getProperty("forge.cora.url", "http://127.0.0.1:8771") + "/api/cora/context";
-    public static final String MIND_TAG = "cora-mind";
 
     private static final ExecutorService VT_EXEC = Executors.newVirtualThreadPerTaskExecutor();
     private static final HttpClient HTTP = HttpClient.newBuilder()
@@ -98,7 +98,7 @@ public final class CoraMuleBridge {
                     CommandSourceStack src = ctx.getSource();
                     COMPANION.getState().onEvent("cora_chat");
                     saveIdea(thought).thenAccept(ok -> src.getServer().execute(() -> src.sendSuccess(() -> Component.literal(ok
-                            ? "[Cora] Idea kept in Mule RAG (" + MIND_TAG + ")."
+                            ? "[Cora] Idea kept in my section of Mule RAG."
                             : "[Cora] Mule RAG is offline: the idea was NOT saved."), false)));
                     return 1;
                 })))
@@ -157,19 +157,19 @@ public final class CoraMuleBridge {
 
     // ------------------------------------------------------------------------------------------------ ideas
 
-    /** Saves a thought to Mule RAG under the {@code cora-mind} tag, apart from the {@code java-forge-verified} engineering notes. */
-    public static CompletableFuture<Boolean> saveIdea(String thought) {
+    /** The body {@code /cora idea} posts: Mule's cora-mind contract {channel, body, source, importance}. */
+    public static String ideaPayload(String thought) {
         JsonObject body = new JsonObject();
-        body.addProperty("title", "Cora idea: " + (thought.length() > 60 ? thought.substring(0, 60) + "..." : thought));
-        JsonArray tags = new JsonArray();
-        tags.add(MIND_TAG);
-        tags.add("idea");
-        body.add("tags", tags);
-        body.addProperty("content", thought);
-        JsonObject meta = new JsonObject();
-        meta.addProperty("source", "air-ship-java /cora idea");
-        body.add("metadata", meta);
-        return post(RAG_NOTES_URL, body.toString(), Duration.ofSeconds(5));
+        body.addProperty("channel", "thought");
+        body.addProperty("body", thought);
+        body.addProperty("source", "air-ship-java");
+        body.addProperty("importance", 1.0);
+        return body.toString();
+    }
+
+    /** Saves a thought to Cora's section of Mule, apart from the engineering notes. */
+    public static CompletableFuture<Boolean> saveIdea(String thought) {
+        return post(CORA_MIND_URL, ideaPayload(thought), Duration.ofSeconds(5));
     }
 
     // ------------------------------------------------------------------------------------------------ the slot brain
