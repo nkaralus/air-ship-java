@@ -2,22 +2,22 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "pattern": [
-    "BBB",
+    "WWW",
     "CHC",
-    "TFT"
+    "BFB"
   ],
   "key": {
-    "B": {
-      "item": "airship:balloon_block"
+    "W": {
+      "tag": "minecraft:wool"
     },
     "C": {
-      "item": "airship:cannon"
+      "item": "airship:airship_cannon"
     },
     "H": {
       "item": "airship:helm"
     },
-    "T": {
-      "item": "airship:steam_thruster"
+    "B": {
+      "item": "minecraft:blast_furnace"
     },
     "F": {
       "item": "airship:fighter_kit"

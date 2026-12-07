@@ -1,18 +1,18 @@
 {
   "variants": {
     "facing=north": {
-      "model": "airship:block/cannon"
+      "model": "airship:block/crew_seat"
     },
     "facing=east": {
-      "model": "airship:block/cannon",
+      "model": "airship:block/crew_seat",
       "y": 90
     },
     "facing=south": {
-      "model": "airship:block/cannon",
+      "model": "airship:block/crew_seat",
       "y": 180
     },
     "facing=west": {
-      "model": "airship:block/cannon",
+      "model": "airship:block/crew_seat",
       "y": 270
     }
   }

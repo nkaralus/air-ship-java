@@ -2,16 +2,26 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "pattern": [
-    "BBB",
+    "WWW",
     "PHP",
-    "TCT"
+    "CBC"
   ],
   "key": {
-    "B": { "item": "airship:balloon_block" },
-    "P": { "tag": "minecraft:planks" },
-    "H": { "item": "airship:helm" },
-    "T": { "item": "airship:steam_thruster" },
-    "C": { "item": "airship:cannon" }
+    "W": {
+      "tag": "minecraft:wool"
+    },
+    "P": {
+      "tag": "minecraft:planks"
+    },
+    "H": {
+      "item": "airship:helm"
+    },
+    "C": {
+      "item": "airship:airship_cannon"
+    },
+    "B": {
+      "item": "minecraft:blast_furnace"
+    }
   },
   "result": {
     "id": "airship:fighter_kit",
