@@ -19,9 +19,11 @@ public final class ModCreativeTabs {
                     .icon(() -> ModItems.HELM.get().getDefaultInstance())
                     .displayItems((parameters, output) -> {
                         output.accept(ModItems.HELM.get());
-                        output.accept(ModItems.BALLOON_BLOCK.get());
-                        output.accept(ModItems.STEAM_THRUSTER.get());
-                        output.accept(ModItems.CANNON.get());
+                        output.accept(ModItems.AIRSHIP_CANNON.get());
+                        output.accept(ModItems.CREW_SEAT.get());
+                        output.accept(ModItems.LANDING_SLAB.get());
+                        output.accept(ModItems.LANDING_CLAMP.get());
+                        output.accept(ModItems.SHIP_TELEGRAPH.get());
                         output.accept(ModItems.ASSEMBLER_WRENCH.get());
                         output.accept(ModItems.FIGHTER_KIT.get());
                         output.accept(ModItems.CORVETTE_KIT.get());

@@ -30,7 +30,7 @@ public class AirshipEntityRenderer extends EntityRenderer<AirshipEntity> {
         poseStack.mulPose(Axis.XP.rotationDegrees(entity.getShipPitch()));
         poseStack.mulPose(Axis.ZP.rotationDegrees(entity.getShipRoll()));
 
-        for (AirshipEntity.VoxelEntry voxel : entity.getVoxels()) {
+        for (AirshipEntity.VoxelEntry voxel : entity.getVisibleVoxels()) {
             poseStack.pushPose();
             poseStack.translate(voxel.dx() - 0.5, voxel.dy(), voxel.dz() - 0.5);
             blockRenderer.renderSingleBlock(voxel.state(), poseStack, bufferSource, packedLight, OverlayTexture.NO_OVERLAY);

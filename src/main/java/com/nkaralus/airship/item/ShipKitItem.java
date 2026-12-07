@@ -1,7 +1,8 @@
 package com.nkaralus.airship.item;
 
-import com.nkaralus.airship.block.CannonBlock;
+import com.nkaralus.airship.block.HelmBlock;
 import com.nkaralus.airship.registry.ModBlocks;
+import com.nkaralus.airship.ship.Blueprint;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -12,35 +13,32 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.state.BlockState;
 
+import javax.annotation.Nullable;
+import java.util.List;
+
+/** Deploys one of the three real ship plans (Fighter, Corvette, Frigate) ahead of the player, bow pointing the way the player faces. */
 public class ShipKitItem extends Item {
     public enum ShipClass {
-        FIGHTER(1, 3, 4),
-        CORVETTE(2, 5, 6),
-        FRIGATE(3, 8, 8);
+        FIGHTER("fighter"),
+        CORVETTE("corvette"),
+        FRIGATE("frigate");
 
-        final int halfWidth;
-        final int halfLength;
-        final int balloonHeight;
+        private final String blueprintName;
 
-        ShipClass(int halfWidth, int halfLength, int balloonHeight) {
-            this.halfWidth = halfWidth;
-            this.halfLength = halfLength;
-            this.balloonHeight = balloonHeight;
+        ShipClass(String blueprintName) {
+            this.blueprintName = blueprintName;
         }
 
-        public int halfWidth() {
-            return halfWidth;
+        public Blueprint blueprint() {
+            return Blueprint.load(blueprintName);
         }
 
-        public int halfLength() {
-            return halfLength;
-        }
-
-        public int balloonHeight() {
-            return balloonHeight;
+        /** Blocks in the plan, helm included. */
+        public int blockCount() {
+            return blueprint().blocks().size() + 1;
         }
     }
 
@@ -55,60 +53,78 @@ public class ShipKitItem extends Item {
     public InteractionResultHolder<ItemStack> use(Level level, Player player, InteractionHand hand) {
         ItemStack stack = player.getItemInHand(hand);
         if (!level.isClientSide) {
-            Vec3 look = player.getLookAngle();
-            BlockPos center = player.blockPosition().offset(
-                    (int) Math.round(look.x * (shipClass.halfLength + 4)),
-                    1,
-                    (int) Math.round(look.z * (shipClass.halfLength + 4))
-            );
-            buildShip(level, center);
-            if (!player.getAbilities().instabuild) {
-                stack.shrink(1);
+            Direction heading = player.getDirection();
+            Blueprint plan = shipClass.blueprint();
+            int sternReach = plan.blocks().stream().mapToInt(b -> turn(b.x(), b.z(), quarterTurns(heading))[1] * heading.getStepZ()
+                    + turn(b.x(), b.z(), quarterTurns(heading))[0] * heading.getStepX()).min().orElse(0);
+            // the plan's rearmost block lands 3 blocks in front of the player; its lowest layer rests on the player's feet level
+            int ahead = 3 - sternReach;
+            BlockPos helm = new BlockPos(player.getBlockX() + heading.getStepX() * ahead, player.getBlockY() - plan.minY(), player.getBlockZ() + heading.getStepZ() * ahead);
+            if (deploy(level, shipClass, helm, heading)) {
+                if (!player.getAbilities().instabuild) {
+                    stack.shrink(1);
+                }
+                player.displayClientMessage(Component.translatable("message.airship.kit_deployed", shipClass.name()), true);
+            } else {
+                player.displayClientMessage(Component.translatable("message.airship.no_room"), true);
             }
-            player.displayClientMessage(Component.translatable("message.airship.kit_deployed", shipClass.name()), true);
         }
         return InteractionResultHolder.sidedSuccess(stack, level.isClientSide);
     }
 
-    private void buildShip(Level level, BlockPos center) {
-        int hw = shipClass.halfWidth;
-        int hl = shipClass.halfLength;
-        int bh = shipClass.balloonHeight;
+    /** Clockwise quarter turns that carry north to the given heading. */
+    public static int quarterTurns(Direction heading) {
+        return (heading.get2DDataValue() + 2) % 4;
+    }
 
-        for (int dx = -hw; dx <= hw; dx++) {
-            for (int dz = -hl; dz <= hl; dz++) {
-                level.setBlock(center.offset(dx, 0, dz), Blocks.OAK_PLANKS.defaultBlockState(), Block.UPDATE_ALL);
-                if (Math.abs(dx) == hw || Math.abs(dz) == hl) {
-                    level.setBlock(center.offset(dx, 1, dz), Blocks.OAK_FENCE.defaultBlockState(), Block.UPDATE_ALL);
-                }
+    /** Turns a plan offset (x, z) clockwise by k quarter turns: (x, z) -> (-z, x). */
+    public static int[] turn(int x, int z, int k) {
+        int rx = x;
+        int rz = z;
+        for (int t = 0; t < k; t++) {
+            int tmp = rx;
+            rx = -rz;
+            rz = tmp;
+        }
+        return new int[]{rx, rz};
+    }
+
+    /**
+     * Builds the plan around a helm position, turned so its bow (north in the plan) points along {@code heading}. Refuses (returns false, placing nothing)
+     * when any cell is occupied by a block that cannot be replaced.
+     */
+    public static boolean deploy(Level level, ShipClass shipClass, BlockPos helm, Direction heading) {
+        Blueprint plan = shipClass.blueprint();
+        int k = quarterTurns(heading);
+        Rotation rotation = Rotation.values()[k];
+        List<Blueprint.Entry> blocks = plan.blocks();
+        for (Blueprint.Entry entry : blocks) {
+            int[] r = turn(entry.x(), entry.z(), k);
+            BlockState existing = level.getBlockState(helm.offset(r[0], entry.y(), r[1]));
+            if (!existing.isAir() && !existing.canBeReplaced()) {
+                return false;
             }
         }
-
-        // Helm at the bridge
-        level.setBlock(center.offset(0, 1, 0), ModBlocks.HELM.get().defaultBlockState(), Block.UPDATE_ALL);
-
-        // Steam thrusters at the stern
-        level.setBlock(center.offset(0, 1, hl), ModBlocks.STEAM_THRUSTER.get().defaultBlockState(), Block.UPDATE_ALL);
-        if (hw >= 2) {
-            level.setBlock(center.offset(-1, 1, hl), ModBlocks.STEAM_THRUSTER.get().defaultBlockState(), Block.UPDATE_ALL);
-            level.setBlock(center.offset(1, 1, hl), ModBlocks.STEAM_THRUSTER.get().defaultBlockState(), Block.UPDATE_ALL);
+        // two passes: solid blocks first, so attached blocks (fences, chains) connect to what is already there
+        for (Blueprint.Entry entry : blocks) {
+            int[] r = turn(entry.x(), entry.z(), k);
+            level.setBlock(helm.offset(r[0], entry.y(), r[1]), entry.state().rotate(rotation), Block.UPDATE_CLIENTS);
         }
-
-        // Broadside cannons
-        level.setBlock(center.offset(-hw, 1, 0), ModBlocks.CANNON.get().defaultBlockState().setValue(CannonBlock.FACING, Direction.WEST), Block.UPDATE_ALL);
-        level.setBlock(center.offset(hw, 1, 0), ModBlocks.CANNON.get().defaultBlockState().setValue(CannonBlock.FACING, Direction.EAST), Block.UPDATE_ALL);
-
-        // Balloon envelope above
-        for (int dx = -hw; dx <= hw; dx++) {
-            for (int dz = -hl + 1; dz <= hl - 1; dz++) {
-                level.setBlock(center.offset(dx, bh, dz), ModBlocks.BALLOON_BLOCK.get().defaultBlockState(), Block.UPDATE_ALL);
+        level.setBlock(helm, ModBlocks.HELM.get().defaultBlockState().setValue(HelmBlock.FACING, heading), Block.UPDATE_CLIENTS);
+        for (Blueprint.Entry entry : blocks) {                // settle fence / bars / chain connections now that every neighbour exists
+            int[] r = turn(entry.x(), entry.z(), k);
+            BlockPos pos = helm.offset(r[0], entry.y(), r[1]);
+            BlockState state = level.getBlockState(pos);
+            BlockState updated = Block.updateFromNeighbourShapes(state, level, pos);
+            if (updated != state) {
+                level.setBlock(pos, updated, Block.UPDATE_CLIENTS);
             }
         }
-        for (int dy = 1; dy < bh; dy++) {
-            level.setBlock(center.offset(-hw, dy, -hl + 1), Blocks.OAK_FENCE.defaultBlockState(), Block.UPDATE_ALL);
-            level.setBlock(center.offset(hw, dy, -hl + 1), Blocks.OAK_FENCE.defaultBlockState(), Block.UPDATE_ALL);
-            level.setBlock(center.offset(-hw, dy, hl - 1), Blocks.OAK_FENCE.defaultBlockState(), Block.UPDATE_ALL);
-            level.setBlock(center.offset(hw, dy, hl - 1), Blocks.OAK_FENCE.defaultBlockState(), Block.UPDATE_ALL);
-        }
+        return true;
+    }
+
+    @Nullable
+    public ShipClass shipClass() {
+        return shipClass;
     }
 }

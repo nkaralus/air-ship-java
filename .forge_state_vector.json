@@ -1,0 +1,22 @@
+{
+  "repo_dir": "C:\\Users\\Nkara\\air-ship-java",
+  "addon_name": "air-ship-java",
+  "stages": {
+    "s1": "SKIPPED",
+    "s2": "SKIPPED",
+    "s3": "SKIPPED"
+  },
+  "failures": {
+    "s1": [],
+    "s2": [],
+    "s3": []
+  },
+  "tree": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "ts": "2026-12-07T21:04:20+00:00",
+  "V": [
+    "SKIPPED",
+    "SKIPPED",
+    "SKIPPED"
+  ],
+  "sig": "4baa159783457eb57fe2e3d3d7992669d099ab56b1513fa81f825cef03a46077"
+}

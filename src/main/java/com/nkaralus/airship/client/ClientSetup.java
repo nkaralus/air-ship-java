@@ -21,6 +21,8 @@ public final class ClientSetup {
 
     @SubscribeEvent
     public static void registerKeys(RegisterKeyMappingsEvent event) {
-        event.register(ClientInput.FIRE_CANNONS);
+        for (var key : ClientInput.KEYS) {
+            event.register(key);
+        }
     }
 }

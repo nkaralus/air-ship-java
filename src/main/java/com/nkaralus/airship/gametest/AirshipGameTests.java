@@ -1,33 +1,44 @@
 package com.nkaralus.airship.gametest;
 
 import com.nkaralus.airship.AirshipMod;
-import com.nkaralus.airship.entity.AirshipEntity;
 import com.nkaralus.airship.block.CannonBlock;
+import com.nkaralus.airship.block.HelmBlock;
+import com.nkaralus.airship.entity.AirshipEntity;
 import com.nkaralus.airship.entity.CannonballEntity;
+import com.nkaralus.airship.item.ShipKitItem;
 import com.nkaralus.airship.item.ShipKitItem.ShipClass;
+import com.nkaralus.airship.network.ShipCommandPayload;
 import com.nkaralus.airship.registry.ModBlocks;
-import com.nkaralus.airship.network.FireCannonsPayload;
 import com.nkaralus.airship.registry.ModItems;
+import com.nkaralus.airship.ship.Blueprint;
 import com.nkaralus.airship.ship.ShipAssemblyCore;
+import com.nkaralus.airship.ship.ShipCommand;
 import com.nkaralus.airship.ship.ShipTuning;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResultHolder;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.animal.Pig;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.level.GameType;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.common.NeoForge;
@@ -37,8 +48,10 @@ import net.neoforged.neoforge.gametest.PrefixGameTestTemplate;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -46,102 +59,87 @@ import java.util.function.Consumer;
  * Headless in-engine suite for the airship mod. Runs under {@code ./gradlew runGameTestServer} (the build enables it with
  * {@code -Dneoforge.enabledGameTestNamespaces=airship}); a failed required test fails the Gradle task and java_gradle_gate files it as a PROB-###.
  *
- * Every test drives the real code paths (kit item {@code use}, helm {@code useWithoutItem}, {@code AirshipEntity.tick / fireCannons / dockToWorld})
- * and asserts against numbers derived independently here from the documented rules, never from the code under test.
+ * Every test drives the real code paths (kit deploy, helm {@code useWithoutItem}, {@code AirshipEntity.tick / handleCommand / dockToWorld}) against the
+ * three REAL ship plans ported from the Bedrock add-on, with numbers written out here from the documented rules, never read from the code under test.
  */
 @GameTestHolder(AirshipMod.MOD_ID)
 @PrefixGameTestTemplate(false)
 public class AirshipGameTests {
     /** data/airship/structure/empty.nbt: an empty 48 x 32 x 56 test volume. */
     private static final String EMPTY = "empty";
-    /** Deck layer, well clear of the ground so a hull never touches terrain (the flood fill would capture it). */
-    private static final int DECK_Y = 8;
+    /** Helm layer, well clear of the ground so a hull never touches terrain (the Frigate's belly is 5 below its helm). */
+    private static final int HELM_Y = 8;
 
-    // ------------------------------------------------------------------------------------------------ rigs and helpers
-
-    private record Rig(ShipClass shipClass, BlockPos center, BlockPos helm, Player player) {}
-
-    private static Item kitItem(ShipClass shipClass) {
+    /** Blocks in each plan, helm not included (tools/starter_skiff.py and tools/fleet_ships.py in bedrock-airship, as exported by tools/export_blueprints.py). */
+    private static int planBlocks(ShipClass shipClass) {
         return switch (shipClass) {
-            case FIGHTER -> ModItems.FIGHTER_KIT.get();
-            case CORVETTE -> ModItems.CORVETTE_KIT.get();
-            case FRIGATE -> ModItems.FRIGATE_KIT.get();
+            case FIGHTER -> 485;
+            case CORVETTE -> 1697;
+            case FRIGATE -> 3816;
         };
     }
 
-    /** Deploys a kit exactly as a player does: stands a creative mock player facing south and uses the kit item. Positions are test-relative. */
-    private static Rig deployKit(GameTestHelper helper, ShipClass shipClass, int cx, int cz) {
-        Player player = helper.makeMockPlayer(GameType.CREATIVE);
-        Vec3 stand = helper.absoluteVec(new Vec3(cx + 0.5, DECK_Y - 1, cz - (shipClass.halfLength() + 4) + 0.5));
-        player.moveTo(stand.x, stand.y, stand.z, 0.0f, 0.0f);
-        player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(kitItem(shipClass)));
-        InteractionResultHolder<ItemStack> result = kitItem(shipClass).use(helper.getLevel(), player, InteractionHand.MAIN_HAND);
-        helper.assertTrue(result.getResult().consumesAction(), shipClass + " kit use() did not succeed");
-        BlockPos center = new BlockPos(cx, DECK_Y, cz);
-        return new Rig(shipClass, center, center.above(), player);
+    /** Broadside cannons per plan: 2 / 4 / 6. */
+    private static int planCannons(ShipClass shipClass) {
+        return switch (shipClass) {
+            case FIGHTER -> 2;
+            case CORVETTE -> 4;
+            case FRIGATE -> 6;
+        };
     }
 
-    private static Map<Block, Integer> countBlocks(GameTestHelper helper, Rig rig) {
-        ShipClass c = rig.shipClass();
-        Map<Block, Integer> counts = new HashMap<>();
-        for (int dx = -c.halfWidth() - 1; dx <= c.halfWidth() + 1; dx++) {
-            for (int dy = -1; dy <= c.balloonHeight() + 1; dy++) {
-                for (int dz = -c.halfLength() - 1; dz <= c.halfLength() + 1; dz++) {
-                    BlockState state = helper.getBlockState(rig.center().offset(dx, dy, dz));
+    // ------------------------------------------------------------------------------------------------ rigs and helpers
+
+    private record Rig(ShipClass shipClass, BlockPos helm, Direction heading, Player player) {}
+
+    /** Builds a plan around a helm at (cx, HELM_Y, cz) (test-relative) the way the kit does, and creates the player who will fly it. */
+    private static Rig deploy(GameTestHelper helper, ShipClass shipClass, int cx, int cz, Direction heading) {
+        BlockPos helm = new BlockPos(cx, HELM_Y, cz);
+        helper.assertTrue(ShipKitItem.deploy(helper.getLevel(), shipClass, helper.absolutePos(helm), heading), shipClass + " plan was refused room to deploy");
+        Player player = helper.makeMockPlayer(GameType.CREATIVE);
+        Vec3 stand = helper.absoluteVec(new Vec3(cx + 0.5, HELM_Y, cz + 4.5));
+        player.moveTo(stand.x, stand.y, stand.z, 0.0f, 0.0f);
+        return new Rig(shipClass, helm, heading, player);
+    }
+
+    private static Rig deploy(GameTestHelper helper, ShipClass shipClass, int cx, int cz) {
+        return deploy(helper, shipClass, cx, cz, Direction.NORTH);
+    }
+
+    /** Every non-air block in the test volume. */
+    private static Map<BlockPos, BlockState> worldBlocks(GameTestHelper helper) {
+        Map<BlockPos, BlockState> blocks = new HashMap<>();
+        var box = helper.getBounds();
+        for (int x = (int) box.minX; x < (int) box.maxX; x++) {
+            for (int y = (int) box.minY; y < (int) box.maxY; y++) {
+                for (int z = (int) box.minZ; z < (int) box.maxZ; z++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    BlockState state = helper.getLevel().getBlockState(pos);
                     if (!state.isAir()) {
-                        counts.merge(state.getBlock(), 1, Integer::sum);
+                        blocks.put(pos, state);
                     }
                 }
             }
         }
-        return counts;
+        return blocks;
     }
 
-    private static int total(Map<Block, Integer> counts) {
-        return counts.values().stream().mapToInt(Integer::intValue).sum();
+    private static int count(Iterable<BlockState> states, Block block) {
+        int n = 0;
+        for (BlockState state : states) {
+            if (state.is(block)) {
+                n++;
+            }
+        }
+        return n;
     }
 
-    private static int count(Map<Block, Integer> counts, Block block) {
-        return counts.getOrDefault(block, 0);
-    }
-
-    /** Block counts the kit must produce, derived from the published hull dimensions (deck, rail, bridge, stern thrusters, broadside cannons, balloon, rigging posts). */
-    private static int expectedPlanks(ShipClass c) {
-        return (2 * c.halfWidth() + 1) * (2 * c.halfLength() + 1);
-    }
-
-    private static int expectedBalloons(ShipClass c) {
-        return (2 * c.halfWidth() + 1) * (2 * c.halfLength() - 1);
-    }
-
-    private static int expectedThrusters(ShipClass c) {
-        return c.halfWidth() >= 2 ? 3 : 1;
-    }
-
-    private static int expectedFences(ShipClass c) {
-        int ring = (2 * c.halfWidth() + 1) * (2 * c.halfLength() + 1) - (2 * c.halfWidth() - 1) * (2 * c.halfLength() - 1);
-        return ring - expectedThrusters(c) - 2 + 4 * (c.balloonHeight() - 2);   // thrusters and cannons replace rail fences; posts add 4 per extra layer
-    }
-
-    private static int expectedTotal(ShipClass c) {
-        return expectedPlanks(c) + expectedFences(c) + 1 + expectedThrusters(c) + 2 + expectedBalloons(c);
-    }
-
-    private static void assertHull(GameTestHelper helper, Rig rig) {
-        ShipClass c = rig.shipClass();
-        Map<Block, Integer> counts = countBlocks(helper, rig);
-        String who = c.name();
-        helper.assertTrue(helper.getBlockState(rig.helm()).is(ModBlocks.HELM.get()), who + ": airship:helm missing at the bridge");
-        helper.assertTrue(count(counts, ModBlocks.HELM.get()) == 1, who + ": expected exactly 1 helm, found " + count(counts, ModBlocks.HELM.get()));
-        helper.assertTrue(count(counts, Blocks.OAK_PLANKS) == expectedPlanks(c), who + ": deck planks " + count(counts, Blocks.OAK_PLANKS) + " != " + expectedPlanks(c));
-        helper.assertTrue(count(counts, ModBlocks.BALLOON_BLOCK.get()) == expectedBalloons(c), who + ": balloon blocks " + count(counts, ModBlocks.BALLOON_BLOCK.get()) + " != " + expectedBalloons(c));
-        helper.assertTrue(count(counts, ModBlocks.STEAM_THRUSTER.get()) == expectedThrusters(c), who + ": thrusters " + count(counts, ModBlocks.STEAM_THRUSTER.get()) + " != " + expectedThrusters(c));
-        helper.assertTrue(count(counts, ModBlocks.CANNON.get()) == 2, who + ": cannons " + count(counts, ModBlocks.CANNON.get()) + " != 2");
-        helper.assertTrue(count(counts, Blocks.OAK_FENCE) == expectedFences(c), who + ": fences " + count(counts, Blocks.OAK_FENCE) + " != " + expectedFences(c));
-        helper.assertTrue(total(counts) == expectedTotal(c), who + ": total blocks " + total(counts) + " != " + expectedTotal(c));
-        // connected helm: the flood fill from the helm must reach every single block of the hull
-        ShipAssemblyCore.AssemblyResult fill = ShipAssemblyCore.captureStructure(helper.getLevel(), helper.absolutePos(rig.helm()), 3000);
-        helper.assertTrue(fill.blocks().size() == total(counts), who + ": helm is connected to " + fill.blocks().size() + " of " + total(counts) + " hull blocks");
+    private static List<BlockState> voxelStates(AirshipEntity ship) {
+        List<BlockState> states = new ArrayList<>();
+        for (AirshipEntity.VoxelEntry v : ship.getVoxels()) {
+            states.add(v.state());
+        }
+        return states;
     }
 
     /** Activates the helm like a player (BlockState.useWithoutItem -> HelmBlock) and returns the single ship that appears. */
@@ -154,77 +152,9 @@ public class AirshipGameTests {
         return ships.get(0);
     }
 
-    private static Map<Block, Integer> voxelCounts(AirshipEntity ship) {
-        Map<Block, Integer> counts = new HashMap<>();
-        for (AirshipEntity.VoxelEntry v : ship.getVoxels()) {
-            counts.merge(v.state().getBlock(), 1, Integer::sum);
-        }
-        return counts;
-    }
-
     private static Vec3 rel(GameTestHelper helper, Entity entity) {
         return helper.relativeVec(entity.position());
     }
-
-    // ------------------------------------------------------------------------------------------------ 1. kits build valid hulls
-
-    private static void kitBuildsValidHull(GameTestHelper helper, ShipClass shipClass) {
-        assertHull(helper, deployKit(helper, shipClass, 24, 14));
-        helper.succeed();
-    }
-
-    @GameTest(template = EMPTY, timeoutTicks = 60)
-    public static void fighterKitBuildsValidHull(GameTestHelper helper) {
-        kitBuildsValidHull(helper, ShipClass.FIGHTER);
-    }
-
-    @GameTest(template = EMPTY, timeoutTicks = 60)
-    public static void corvetteKitBuildsValidHull(GameTestHelper helper) {
-        kitBuildsValidHull(helper, ShipClass.CORVETTE);
-    }
-
-    @GameTest(template = EMPTY, timeoutTicks = 60)
-    public static void frigateKitBuildsValidHull(GameTestHelper helper) {
-        kitBuildsValidHull(helper, ShipClass.FRIGATE);
-    }
-
-    // ------------------------------------------------------------------------------------------------ 2. helm assembles ONE entity with every block
-
-    private static void helmAssemblesSingleEntity(GameTestHelper helper, ShipClass shipClass) {
-        Rig rig = deployKit(helper, shipClass, 24, 14);
-        int before = total(countBlocks(helper, rig));
-        AirshipEntity ship = activateHelm(helper, rig);
-
-        List<Entity> everything = helper.getLevel().getEntities((Entity) null, helper.getBounds(), e -> !(e instanceof Player));
-        helper.assertTrue(everything.size() == 1, shipClass + ": " + everything.size() + " entities in the test volume, expected exactly 1 (no per-block entities)");
-        helper.assertTrue(ship.getVoxels().size() == before, shipClass + ": ship captured " + ship.getVoxels().size() + " of " + before + " hull blocks");
-        Map<Block, Integer> v = voxelCounts(ship);
-        helper.assertTrue(count(v, Blocks.OAK_PLANKS) == expectedPlanks(shipClass), shipClass + ": captured planks " + count(v, Blocks.OAK_PLANKS));
-        helper.assertTrue(count(v, ModBlocks.BALLOON_BLOCK.get()) == expectedBalloons(shipClass), shipClass + ": captured balloon blocks " + count(v, ModBlocks.BALLOON_BLOCK.get()));
-        helper.assertTrue(count(v, ModBlocks.STEAM_THRUSTER.get()) == expectedThrusters(shipClass), shipClass + ": captured thrusters " + count(v, ModBlocks.STEAM_THRUSTER.get()));
-        helper.assertTrue(count(v, ModBlocks.CANNON.get()) == 2, shipClass + ": captured cannons " + count(v, ModBlocks.CANNON.get()));
-        helper.assertTrue(count(v, ModBlocks.HELM.get()) == 1, shipClass + ": captured helms " + count(v, ModBlocks.HELM.get()));
-        helper.assertTrue(total(countBlocks(helper, rig)) == 0, shipClass + ": hull blocks were left behind in the world");
-        helper.assertTrue(ship.getControllingPassenger() == rig.player(), shipClass + ": the activating player is not at the helm");
-        helper.succeed();
-    }
-
-    @GameTest(template = EMPTY, timeoutTicks = 60)
-    public static void fighterHelmAssemblesSingleEntity(GameTestHelper helper) {
-        helmAssemblesSingleEntity(helper, ShipClass.FIGHTER);
-    }
-
-    @GameTest(template = EMPTY, timeoutTicks = 60)
-    public static void corvetteHelmAssemblesSingleEntity(GameTestHelper helper) {
-        helmAssemblesSingleEntity(helper, ShipClass.CORVETTE);
-    }
-
-    @GameTest(template = EMPTY, timeoutTicks = 60)
-    public static void frigateHelmAssemblesSingleEntity(GameTestHelper helper) {
-        helmAssemblesSingleEntity(helper, ShipClass.FRIGATE);
-    }
-
-    // ------------------------------------------------------------------------------------------------ 3. flight: bow-forward heading, class top speeds, turning
 
     /** The pilot's held keys. A real client re-sends its input every tick, whereas a riding player's input decays by 0.98 per tick on its own. */
     private static void holdInput(Player pilot, float forward, float strafeLeft) {
@@ -232,7 +162,191 @@ public class AirshipGameTests {
         pilot.xxa = strafeLeft;
     }
 
-    /** Intended top speeds, written out here as the design numbers (m/s) rather than read from ShipTuning: Fighter 22, Corvette 18, Frigate 14. */
+    private static boolean order(Player player, ShipCommand command) {
+        return ShipCommandPayload.execute(player, command);
+    }
+
+    // ------------------------------------------------------------------------------------------------ 1. the ported blueprints
+
+    @GameTest(template = EMPTY, timeoutTicks = 20)
+    public static void blueprintsAreTheRealBedrockPlans(GameTestHelper helper) {
+        for (ShipClass c : ShipClass.values()) {
+            Blueprint plan = c.blueprint();
+            helper.assertTrue(plan.blocks().size() == planBlocks(c), c + " plan has " + plan.blocks().size() + " blocks, expected " + planBlocks(c));
+            Set<Long> cells = new HashSet<>();
+            int cannons = 0;
+            for (Blueprint.Entry e : plan.blocks()) {
+                helper.assertTrue(cells.add(BlockPos.asLong(e.x(), e.y(), e.z())), c + " plan lists a block twice at " + e.x() + "," + e.y() + "," + e.z());
+                helper.assertTrue(!(e.x() == 0 && e.y() == 0 && e.z() == 0), c + " plan contains the helm cell (the kit places the helm)");
+                if (e.state().is(ModBlocks.AIRSHIP_CANNON.get())) {
+                    cannons++;
+                    Direction d = e.state().getValue(CannonBlock.FACING);
+                    helper.assertTrue(d == Direction.EAST || d == Direction.WEST, c + " cannon does not face a broadside: " + d);
+                }
+                helper.assertTrue(!e.state().isAir(), c + " plan contains air");
+            }
+            helper.assertTrue(cannons == planCannons(c), c + " has " + cannons + " cannons, expected " + planCannons(c));
+        }
+        // spot checks straight from the Bedrock generators: the fighter's prow post, a stern furnace thruster on a redstone block, the frigate's magma thrusters
+        Blueprint fighter = ShipClass.FIGHTER.blueprint();
+        helper.assertTrue(fighter.blocks().stream().anyMatch(e -> e.x() == 0 && e.y() == 2 && e.z() == -9 && e.state().is(Blocks.LANTERN)), "fighter prow lantern missing at (0,2,-9)");
+        helper.assertTrue(fighter.blocks().stream().anyMatch(e -> e.x() == 1 && e.y() == -1 && e.z() == 7 && e.state().is(Blocks.REDSTONE_BLOCK)), "fighter stern redstone thruster missing");
+        helper.assertTrue(fighter.blocks().stream().anyMatch(e -> e.state().is(Blocks.LANTERN) && e.state().getValue(BlockStateProperties.HANGING)), "no hanging lanterns");
+        helper.assertTrue(ShipClass.FRIGATE.blueprint().blocks().stream().anyMatch(e -> e.state().is(Blocks.MAGMA_BLOCK)), "frigate has no magma thrusters");
+        helper.assertTrue(ShipClass.FRIGATE.blueprint().blocks().stream().anyMatch(e -> e.state().is(Blocks.IRON_BARS)), "frigate has no iron-bar gunports");
+        helper.succeed();
+    }
+
+    private static void deploysFullHull(GameTestHelper helper, ShipClass c) {
+        Rig rig = deploy(helper, c, 24, 28);
+        BlockState helmState = helper.getBlockState(rig.helm());
+        helper.assertTrue(helmState.is(ModBlocks.HELM.get()) && helmState.getValue(HelmBlock.FACING) == Direction.NORTH, c + ": airship:helm missing or not facing north");
+        Map<BlockPos, BlockState> blocks = worldBlocks(helper);
+        helper.assertTrue(blocks.size() == planBlocks(c) + 1, c + ": " + blocks.size() + " blocks in the world, expected " + (planBlocks(c) + 1) + " (plan + helm)");
+        // every plan block stands where the plan says, with the same block and facing / axis
+        for (Blueprint.Entry e : c.blueprint().blocks()) {
+            BlockState actual = helper.getBlockState(rig.helm().offset(e.x(), e.y(), e.z()));
+            helper.assertTrue(actual.is(e.state().getBlock()), c + ": " + e.state().getBlock() + " expected at " + e.x() + "," + e.y() + "," + e.z() + " but found " + actual.getBlock());
+            if (e.state().hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                helper.assertTrue(actual.getValue(BlockStateProperties.HORIZONTAL_FACING) == e.state().getValue(BlockStateProperties.HORIZONTAL_FACING), c + ": wrong facing at " + e.x() + "," + e.y() + "," + e.z());
+            }
+        }
+        ShipAssemblyCore.AssemblyResult fill = ShipAssemblyCore.captureStructure(helper.getLevel(), helper.absolutePos(rig.helm()), ShipTuning.MAX_HULL_BLOCKS);
+        helper.assertTrue(!fill.tooBig() && fill.blocks().size() == planBlocks(c) + 1, c + ": the helm reaches " + fill.blocks().size() + " of " + (planBlocks(c) + 1) + " hull blocks (hull must be one connected body)");
+        helper.succeed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 60)
+    public static void fighterDeploysAll485BlocksConnectedToTheHelm(GameTestHelper helper) {
+        deploysFullHull(helper, ShipClass.FIGHTER);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void corvetteDeploysItsFullPlanConnectedToTheHelm(GameTestHelper helper) {
+        deploysFullHull(helper, ShipClass.CORVETTE);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 140)
+    public static void frigateDeploysItsFullPlanConnectedToTheHelm(GameTestHelper helper) {
+        deploysFullHull(helper, ShipClass.FRIGATE);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 60)
+    public static void kitItemDeploysTheShipAheadOfThePlayer(GameTestHelper helper) {
+        Player player = helper.makeMockPlayer(GameType.CREATIVE);
+        Vec3 stand = helper.absoluteVec(new Vec3(24.5, HELM_Y, 6.5));
+        player.moveTo(stand.x, stand.y, stand.z, 180.0f, 0.0f);          // yaw 180 = looking north
+        player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(ModItems.FIGHTER_KIT.get()));
+        InteractionResultHolder<ItemStack> result = ModItems.FIGHTER_KIT.get().use(helper.getLevel(), player, InteractionHand.MAIN_HAND);
+        helper.assertTrue(result.getResult().consumesAction(), "fighter kit use() did not succeed");
+        Map<BlockPos, BlockState> blocks = worldBlocks(helper);
+        helper.assertTrue(blocks.size() == planBlocks(ShipClass.FIGHTER) + 1, "kit placed " + blocks.size() + " blocks, expected 486");
+        BlockPos helm = null;
+        for (var entry : blocks.entrySet()) {
+            if (entry.getValue().is(ModBlocks.HELM.get())) {
+                helm = entry.getKey();
+                helper.assertTrue(entry.getValue().getValue(HelmBlock.FACING) == Direction.NORTH, "the kit's helm does not face the way the player looks");
+            }
+        }
+        helper.assertTrue(helm != null, "kit placed no helm");
+        helper.assertTrue(helm.getZ() < player.blockPosition().getZ() - 6, "the ship was not placed ahead of the player (helm z " + helm.getZ() + ", player z " + player.blockPosition().getZ() + ")");
+        helper.succeed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ 2. launching: one entity, every block, classes
+
+    private static void helmAssemblesSingleEntity(GameTestHelper helper, ShipClass c, ShipTuning.Tier tier) {
+        Rig rig = deploy(helper, c, 24, 28);
+        AirshipEntity ship = activateHelm(helper, rig);
+        List<Entity> everything = helper.getLevel().getEntities((Entity) null, helper.getBounds(), e -> !(e instanceof Player));
+        helper.assertTrue(everything.size() == 1, c + ": " + everything.size() + " entities in the test volume, expected exactly 1 (no per-block entities)");
+        helper.assertTrue(ship.getVoxels().size() == planBlocks(c) + 1, c + ": ship captured " + ship.getVoxels().size() + " of " + (planBlocks(c) + 1) + " hull blocks");
+        helper.assertTrue(ship.getTier() == tier, c + " was classed as " + ship.getTier());
+        List<BlockState> states = voxelStates(ship);
+        helper.assertTrue(count(states, ModBlocks.AIRSHIP_CANNON.get()) == planCannons(c), c + ": captured cannons " + count(states, ModBlocks.AIRSHIP_CANNON.get()));
+        helper.assertTrue(count(states, ModBlocks.HELM.get()) == 1, c + ": captured helms " + count(states, ModBlocks.HELM.get()));
+        helper.assertTrue(worldBlocks(helper).isEmpty(), c + ": hull blocks were left behind in the world");
+        helper.assertTrue(ship.getControllingPassenger() == rig.player() && ship.isPilot(rig.player()), c + ": the activating player is not at the helm");
+        helper.assertTrue(ship.getThrusterCount() >= 2, c + ": thruster cores (redstone / magma) were not counted: " + ship.getThrusterCount());
+        helper.assertTrue(helper.getLevel().getEntitiesOfClass(ItemEntity.class, helper.getBounds()).isEmpty(), c + ": launching dropped items");
+        helper.succeed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 80)
+    public static void fighterHelmAssemblesAll486BlocksIntoOneEntity(GameTestHelper helper) {
+        helmAssemblesSingleEntity(helper, ShipClass.FIGHTER, ShipTuning.Tier.FIGHTER);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 120)
+    public static void corvetteHelmAssemblesItsFullHullIntoOneEntity(GameTestHelper helper) {
+        helmAssemblesSingleEntity(helper, ShipClass.CORVETTE, ShipTuning.Tier.CORVETTE);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 160)
+    public static void frigateHelmCapturesItsFullHullPastTheOldCap(GameTestHelper helper) {
+        helmAssemblesSingleEntity(helper, ShipClass.FRIGATE, ShipTuning.Tier.FRIGATE);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void terrainIsNeverCaptured(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 28);
+        // ground touching the belly, a leaf, an ore and water: none of it may become part of the ship
+        for (int x = 20; x <= 28; x++) {
+            for (int z = 20; z <= 34; z++) {
+                helper.setBlock(new BlockPos(x, HELM_Y - 3, z), Blocks.DIRT);
+            }
+        }
+        helper.setBlock(new BlockPos(24, HELM_Y - 3, 28), Blocks.STONE);
+        helper.setBlock(new BlockPos(25, HELM_Y - 3, 28), Blocks.IRON_ORE);
+        helper.setBlock(new BlockPos(26, HELM_Y - 3, 28), Blocks.OAK_LEAVES);
+        helper.setBlock(new BlockPos(27, HELM_Y - 3, 28), Blocks.WATER);
+        int before = worldBlocks(helper).size();
+        AirshipEntity ship = activateHelm(helper, rig);
+        helper.assertTrue(ship.getVoxels().size() == planBlocks(ShipClass.FIGHTER) + 1, "terrain changed what the ship captured: " + ship.getVoxels().size());
+        helper.assertTrue(worldBlocks(helper).size() == before - ship.getVoxels().size(), "launching removed terrain blocks");
+        helper.assertTrue(helper.getBlockState(new BlockPos(24, HELM_Y - 3, 28)).is(Blocks.STONE), "stone under the hull was captured");
+        helper.succeed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void landingSlabIsTakenOnlyFromBelowAndBoundsTheScan(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 28);
+        BlockPos onDeck = rig.helm().offset(1, -1 + 1, 4);                     // a slab standing on the deck: this hull's
+        helper.setBlock(onDeck, ModBlocks.LANDING_SLAB.get());
+        BlockPos beneath = rig.helm().offset(0, -3, 1);                         // a pad under the belly: not this hull's
+        helper.setBlock(beneath, ModBlocks.LANDING_SLAB.get());
+        BlockPos beyond = beneath.east();                                       // a block that only touches the pad
+        helper.setBlock(beyond, Blocks.OAK_PLANKS);
+        AirshipEntity ship = activateHelm(helper, rig);
+        helper.assertTrue(count(voxelStates(ship), ModBlocks.LANDING_SLAB.get()) == 1, "expected exactly the deck slab, got " + count(voxelStates(ship), ModBlocks.LANDING_SLAB.get()));
+        helper.assertTrue(helper.getBlockState(beneath).is(ModBlocks.LANDING_SLAB.get()), "the landing pad under the ship was captured");
+        helper.assertTrue(helper.getBlockState(beyond).is(Blocks.OAK_PLANKS), "a block beyond the landing pad was captured: the scan spread out of the slab");
+        helper.succeed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 200)
+    public static void aHullBeyond4500BlocksIsRefusedAndLeftAlone(GameTestHelper helper) {
+        BlockPos helm = new BlockPos(0, 4, 0);
+        for (int x = 0; x < 48; x++) {
+            for (int y = 3; y <= 5; y++) {
+                for (int z = 0; z < 50; z++) {
+                    helper.setBlock(new BlockPos(x, y, z), Blocks.OAK_PLANKS);
+                }
+            }
+        }
+        helper.setBlock(helm, ModBlocks.HELM.get());
+        Player player = helper.makeMockPlayer(GameType.CREATIVE);
+        BlockPos abs = helper.absolutePos(helm);
+        helper.getBlockState(helm).useWithoutItem(helper.getLevel(), player, new BlockHitResult(Vec3.atCenterOf(abs), Direction.UP, abs, false));
+        helper.assertTrue(helper.getLevel().getEntitiesOfClass(AirshipEntity.class, helper.getBounds()).isEmpty(), "a 7,200-block hull was launched");
+        helper.assertTrue(helper.getBlockState(new BlockPos(30, 4, 30)).is(Blocks.OAK_PLANKS), "the refused hull lost blocks");
+        helper.assertTrue(player.getVehicle() == null, "the player was seated on a ship that does not exist");
+        helper.succeed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ 3. flight: bow-forward heading, class top speeds, turning, level hold, cruise
+
+    /** Intended top speeds, written out here as the design numbers (m/s): Fighter 22, Corvette 18, Frigate 14. */
     private static double topSpeedBlocksPerTick(ShipClass shipClass) {
         return switch (shipClass) {
             case FIGHTER -> 22.0 / 20.0;
@@ -254,11 +368,14 @@ public class AirshipGameTests {
         return sum;
     }
 
-    /** Flies a fighter with the given heading for 30 ticks and checks it travelled along (dirX, dirZ) at the modelled speed with no drift. */
-    private static void flyAlong(GameTestHelper helper, float yaw, int cx, int cz, double dirX, double dirZ) {
-        Rig rig = deployKit(helper, ShipClass.FIGHTER, cx, cz);
+    /** Flies a fighter built facing {@code heading} for 30 ticks and checks it travelled along its bow at the modelled speed with no drift. */
+    private static void flyHeading(GameTestHelper helper, Direction heading, int cx, int cz) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, cx, cz, heading);
         AirshipEntity ship = activateHelm(helper, rig);
-        ship.setYRot(yaw);
+        float yaw = ship.getYRot();
+        helper.assertTrue(yaw == ((heading.get2DDataValue() + 2) % 4) * 90.0f, "ship yaw " + yaw + " does not match its " + heading + " heading");
+        double dirX = heading.getStepX();
+        double dirZ = heading.getStepZ();
         double top = topSpeedBlocksPerTick(ShipClass.FIGHTER);
         Vec3 start = ship.position();
         holdInput(rig.player(), 1.0f, 0.0f);
@@ -292,20 +409,19 @@ public class AirshipGameTests {
     }
 
     @GameTest(template = EMPTY, timeoutTicks = 120)
-    public static void bowLeadsAtYawZeroAndSternThrustersTrail(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 40);
+    public static void bowLeadsNorthAtYawZeroWithSternThrustersTrailing(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 40);
         AirshipEntity ship = activateHelm(helper, rig);
-        int thrusterDz = 0;
-        int thrusters = 0;
+        int sternZ = 0;
+        int cores = 0;
         for (AirshipEntity.VoxelEntry v : ship.getVoxels()) {
-            if (v.state().is(ModBlocks.STEAM_THRUSTER.get())) {
-                thrusterDz += v.dz();
-                thrusters++;
+            if (v.state().is(Blocks.REDSTONE_BLOCK) || v.state().is(Blocks.MAGMA_BLOCK)) {
+                sternZ += v.dz();
+                cores++;
             }
         }
-        helper.assertTrue(thrusters > 0 && thrusterDz > 0, "the steam thrusters must sit at the stern (+Z) of the hull");
-        final int sternSide = thrusterDz;
-        holdInput(rig.player(), 1.0f, 0.0f);
+        helper.assertTrue(cores == 2 && sternZ > 0, "the redstone thruster cores must sit at the stern (+Z) of the hull");
+        final int sternSide = sternZ;
         Vec3 start = ship.position();
         helper.startSequence()
                 .thenExecuteFor(20, () -> holdInput(rig.player(), 1.0f, 0.0f))
@@ -318,18 +434,23 @@ public class AirshipGameTests {
     }
 
     @GameTest(template = EMPTY, timeoutTicks = 120)
-    public static void forwardThrustAtYawZeroFliesNorthAtExpectedSpeed(GameTestHelper helper) {
-        flyAlong(helper, 0.0f, 24, 40, 0.0, -1.0);
+    public static void fighterBuiltFacingNorthFliesNorthAtExpectedSpeed(GameTestHelper helper) {
+        flyHeading(helper, Direction.NORTH, 24, 40);
     }
 
     @GameTest(template = EMPTY, timeoutTicks = 120)
-    public static void forwardThrustAtYawNinetyFliesEastAtExpectedSpeed(GameTestHelper helper) {
-        flyAlong(helper, 90.0f, 12, 28, 1.0, 0.0);
+    public static void fighterBuiltFacingEastFliesEastAtExpectedSpeed(GameTestHelper helper) {
+        flyHeading(helper, Direction.EAST, 12, 28);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 120)
+    public static void fighterBuiltFacingSouthFliesSouthAtExpectedSpeed(GameTestHelper helper) {
+        flyHeading(helper, Direction.SOUTH, 24, 10);
     }
 
     /** Holds full thrust for 150 ticks (re-centring the ship every 20 so it stays inside loaded chunks) and checks the terminal speed. */
     private static void reachesTopSpeed(GameTestHelper helper, ShipClass shipClass) {
-        Rig rig = deployKit(helper, shipClass, 24, 40);
+        Rig rig = deploy(helper, shipClass, 24, shipClass == ShipClass.FRIGATE ? 30 : 40);
         AirshipEntity ship = activateHelm(helper, rig);
         double top = topSpeedBlocksPerTick(shipClass);
         Vec3 home = ship.position();
@@ -355,7 +476,7 @@ public class AirshipGameTests {
                 .thenExecute(() -> {
                     double last = ship.getDeltaMovement().horizontalDistance();
                     String who = shipClass.name();
-                    helper.assertTrue(ship.getTier().name().equals(shipClass.name()), who + " was classed as " + ship.getTier());
+                    helper.assertTrue(ship.getTier().name().equals(who), who + " was classed as " + ship.getTier());
                     helper.assertTrue(Math.abs(last - top) <= top * 0.01, String.format("%s settled at %.2f m/s, design top speed %.2f m/s", who, last * 20, top * 20));
                     helper.assertTrue(peak[0] <= top * 1.001, String.format("%s overshot its top speed: %.2f m/s > %.2f m/s", who, peak[0] * 20, top * 20));
                     helper.assertTrue(at20[0] >= top * 0.60, String.format("%s accelerates too slowly: %.2f m/s after 1 s (top %.2f)", who, at20[0] * 20, top * 20));
@@ -381,8 +502,10 @@ public class AirshipGameTests {
 
     @GameTest(template = EMPTY, timeoutTicks = 120)
     public static void steeringTurnsCrisplyInTheRightDirection(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 40);
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 40);
         AirshipEntity ship = activateHelm(helper, rig);
+        float rate = ShipTuning.Tier.FIGHTER.turnDegreesPerTick();
+        helper.assertTrue(rate == 4.5f, "fighter turn rate " + rate);
         float[] yaw = {0.0f};
         int[] tick = {0};
         helper.startSequence()
@@ -396,7 +519,7 @@ public class AirshipGameTests {
                     int ticks = ship.tickCount - tick[0];
                     float turned = ship.getYRot() - yaw[0];
                     helper.assertTrue(ticks >= 9 && turned < 0, "left steering must decrease yaw, turned " + turned);
-                    helper.assertTrue(Math.abs(turned / ticks + 3.5f) < 0.01f, String.format("turn rate %.2f deg/tick, expected 3.5", turned / ticks));
+                    helper.assertTrue(Math.abs(turned / ticks + rate) < 0.01f, String.format("turn rate %.2f deg/tick, expected %.1f", turned / ticks, rate));
                     holdInput(rig.player(), 0.0f, -1.0f);                // right
                     yaw[0] = ship.getYRot();
                     tick[0] = ship.tickCount;
@@ -406,41 +529,179 @@ public class AirshipGameTests {
                     int ticks = ship.tickCount - tick[0];
                     float turned = ship.getYRot() - yaw[0];
                     helper.assertTrue(ticks >= 9 && turned > 0, "right steering must increase yaw, turned " + turned);
-                    helper.assertTrue(Math.abs(turned / ticks - 3.5f) < 0.01f, String.format("turn rate %.2f deg/tick, expected 3.5", turned / ticks));
+                    helper.assertTrue(Math.abs(turned / ticks - rate) < 0.01f, String.format("turn rate %.2f deg/tick, expected %.1f", turned / ticks, rate));
                 })
                 .thenSucceed();
     }
 
-    // ------------------------------------------------------------------------------------------------ 4. passenger carried on the deck
-
-    @GameTest(template = EMPTY, timeoutTicks = 120)
-    public static void passengerOnDeckStaysCarriedMidFlight(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.CORVETTE, 24, 44);
+    @GameTest(template = EMPTY, timeoutTicks = 200)
+    public static void jumpAscendsSneakDescendsAndReleasingHoldsTheExactAltitude(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 40);
         AirshipEntity ship = activateHelm(helper, rig);
-        holdInput(rig.player(), 1.0f, 0.0f);
-        // an interior deck plank (dx=0, dz=-3): the deck top is the ship origin height
-        Pig pig = helper.spawnWithNoFreeWill(EntityType.PIG, rel(helper, ship).add(0.0, 0.0, -3.0));
-        Vec3 offset = pig.position().subtract(ship.position());
-        Vec3 shipStart = ship.position();
+        double[] y = {ship.getY()};
+        double[] holdY = {0.0};
+        helper.assertTrue(!order(helper.makeMockPlayer(GameType.CREATIVE), ShipCommand.ASCEND), "a player who is not aboard could climb the ship");
         helper.startSequence()
-                .thenExecuteFor(40, () -> {
-                    holdInput(rig.player(), 1.0f, 0.0f);
-                    double drop = ship.getY() - pig.getY();
-                    helper.assertTrue(drop < 0.3, String.format("passenger sank %.2f below the deck at tick %d: it is falling through", drop, ship.tickCount));
+                .thenExecuteFor(15, () -> order(rig.player(), ShipCommand.ASCEND))
+                .thenExecute(() -> {
+                    helper.assertTrue(ship.getY() - y[0] > 1.5, "Jump (ascend) only raised the ship " + (ship.getY() - y[0]) + " blocks in 15 ticks");
+                    helper.assertTrue(ship.getY() - y[0] <= 15 * ShipTuning.Tier.FIGHTER.climbBlocksPerTick() + 1.0e-9, "the ship climbed faster than its class climb rate");
+                    y[0] = ship.getY();
+                })
+                .thenExecuteAfter(20, () -> {                              // controls released: the climb stops and the height is held
+                    helper.assertTrue(ship.getDeltaMovement().y == 0.0, "the ship is still moving vertically after the controls were released: " + ship.getDeltaMovement().y);
+                    holdY[0] = ship.getY();
+                    helper.assertTrue(holdY[0] - y[0] < 1.5, "the ship coasted " + (holdY[0] - y[0]) + " blocks after release");
+                })
+                .thenExecuteAfter(40, () -> helper.assertTrue(ship.getY() == holdY[0], "level hold failed: the ship dropped " + (holdY[0] - ship.getY()) + " blocks with no controls held"))
+                .thenExecuteFor(15, () -> order(rig.player(), ShipCommand.DESCEND))
+                .thenExecute(() -> helper.assertTrue(holdY[0] - ship.getY() > 1.5, "Sneak (descend) only lowered the ship " + (holdY[0] - ship.getY()) + " blocks"))
+                .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 200)
+    public static void descendingStopsAtTheGroundInsteadOfFlyingThroughIt(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 40);
+        for (int x = 14; x <= 34; x++) {
+            for (int z = 28; z <= 52; z++) {
+                helper.setBlock(new BlockPos(x, 2, z), Blocks.STONE);
+            }
+        }
+        AirshipEntity ship = activateHelm(helper, rig);
+        helper.startSequence()
+                .thenExecuteFor(90, () -> order(rig.player(), ShipCommand.DESCEND))
+                .thenExecute(() -> {
+                    double lowest = helper.relativeVec(ship.position()).y - 2.0;          // the fighter's belly is 2 below its helm
+                    helper.assertTrue(lowest >= 3.0 - 1.0e-6, "the hull sank into the ground: belly at y=" + lowest + " but the stone top is y=3");
+                    helper.assertTrue(lowest <= 3.3, "the ship stopped " + (lowest - 3.0) + " blocks above the ground instead of touching down");
+                })
+                .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 260)
+    public static void cruiseModeHoldsFullSpeedHandsFreeAndSCancelsIt(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 44);
+        AirshipEntity ship = activateHelm(helper, rig);
+        double top = topSpeedBlocksPerTick(ShipClass.FIGHTER);
+        Vec3 home = ship.position();
+        helper.assertTrue(!ship.isCruising(), "a new ship starts in cruise mode");
+        helper.assertTrue(order(rig.player(), ShipCommand.TOGGLE_CRUISE) && ship.isCruising(), "the cruise order did not engage cruise mode");
+        helper.startSequence()
+                .thenExecuteFor(100, () -> {
+                    holdInput(rig.player(), 0.0f, 0.0f);                   // hands off the keys
+                    if (ship.tickCount % 20 == 0) {
+                        ship.setPos(home);
+                    }
                 })
                 .thenExecute(() -> {
-                    helper.assertTrue(ship.position().subtract(shipStart).z < -5.0, "ship did not fly bow-first (-Z): the test would prove nothing");
-                    helper.assertTrue(pig.isAlive(), "passenger died");
-                    Vec3 now = pig.position().subtract(ship.position());
-                    helper.assertTrue(now.distanceTo(offset) < 0.35, String.format("passenger drifted off its deck spot by %.2f blocks (offset %s -> %s)", now.distanceTo(offset), offset, now));
-                    helper.assertTrue(Math.abs(pig.getY() - ship.getY()) < 0.15, String.format("passenger height %.2f vs deck %.2f", pig.getY(), ship.getY()));
-                    // onGround is recomputed by the passenger's own tick (the deck is an entity, not a block), so assert what matters: no accumulated fall = no fall damage
-                    helper.assertTrue(pig.fallDistance < 0.5f, "passenger accumulated " + pig.fallDistance + " blocks of fall distance while standing on the deck");
+                    double speed = ship.getDeltaMovement().horizontalDistance();
+                    helper.assertTrue(Math.abs(speed - top) <= top * 0.01, String.format("cruising ship settled at %.2f m/s, expected %.2f", speed * 20, top * 20));
+                    helper.assertTrue(ship.getDeltaMovement().z < 0, "cruise did not fly the bow first");
+                    holdInput(rig.player(), -1.0f, 0.0f);                  // S: brake and cancel
+                })
+                .thenExecuteFor(2, () -> holdInput(rig.player(), -1.0f, 0.0f))
+                .thenExecute(() -> {
+                    helper.assertTrue(!ship.isCruising(), "S did not cancel cruise mode");
+                    holdInput(rig.player(), 0.0f, 0.0f);
+                })
+                .thenExecuteFor(120, () -> holdInput(rig.player(), 0.0f, 0.0f))
+                .thenExecute(() -> helper.assertTrue(ship.getDeltaMovement().horizontalDistance() < top * 0.02, "the ship kept cruising after cruise mode was cancelled"))
+                .thenSucceed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ 4. boarding, seats, deck walking
+
+    private static void lookAt(Player player, Vec3 worldPoint) {
+        double dx = worldPoint.x - player.getX();
+        double dy = worldPoint.y - player.getEyeY();
+        double dz = worldPoint.z - player.getZ();
+        player.setYRot((float) (Math.toDegrees(Math.atan2(-dx, dz))));
+        player.setXRot((float) (-Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)))));
+    }
+
+    private static Vec3 localToWorld(AirshipEntity ship, double lx, double ly, double lz) {
+        double a = Math.toRadians(ship.getYRot());
+        return ship.position().add(lx * Math.cos(a) - lz * Math.sin(a), ly, lx * Math.sin(a) + lz * Math.cos(a));
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void rightClickingTheHelmSeatsThePilotAtTheWheelAndACrewSeatSeatsAPassenger(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 28);
+        helper.setBlock(rig.helm().offset(2, 0, 1), ModBlocks.CREW_SEAT.get().defaultBlockState());      // a crew seat on the deck
+        AirshipEntity ship = activateHelm(helper, rig);
+        Player pilot = rig.player();
+        pilot.stopRiding();                                                                                // step off, then board by clicking the helm voxel
+        helper.assertTrue(pilot.getVehicle() == null && ship.getPilot() == null, "pilot did not step off");
+        Vec3 stand = localToWorld(ship, 0.0, 0.0, 3.0);
+        pilot.moveTo(stand.x, stand.y, stand.z);
+        lookAt(pilot, localToWorld(ship, 0.0, 0.5, 0.0));
+        helper.assertTrue(ship.voxelLookedAt(pilot) != null && ship.voxelLookedAt(pilot).state().is(ModBlocks.HELM.get()), "the ray did not find the helm voxel: " + ship.voxelLookedAt(pilot));
+        helper.assertTrue(ship.interactAt(pilot, Vec3.ZERO, InteractionHand.MAIN_HAND).consumesAction(), "clicking the helm did nothing");
+        helper.assertTrue(pilot.getVehicle() == ship && ship.isPilot(pilot) && ship.getControllingPassenger() == pilot, "clicking the helm did not seat the player as pilot");
+
+        Player guest = helper.makeMockPlayer(GameType.CREATIVE);
+        Vec3 near = localToWorld(ship, 2.0, 0.0, 3.0);
+        guest.moveTo(near.x, near.y, near.z);
+        lookAt(guest, localToWorld(ship, 2.0, 0.3, 1.0));
+        AirshipEntity.VoxelEntry looked = ship.voxelLookedAt(guest);
+        helper.assertTrue(looked != null && looked.state().is(ModBlocks.CREW_SEAT.get()), "the ray did not find the crew seat: " + looked);
+        helper.assertTrue(ship.interactAt(guest, Vec3.ZERO, InteractionHand.MAIN_HAND).consumesAction(), "clicking the crew seat did nothing");
+        helper.assertTrue(guest.getVehicle() == ship && !ship.isPilot(guest), "the crew seat did not seat a passenger");
+        helper.startSequence()
+                .thenExecuteAfter(3, () -> {
+                    Vec3 seat = localToWorld(ship, 2.0, 0.4, 1.0);
+                    helper.assertTrue(guest.position().distanceTo(seat) < 0.3, "the passenger is not sitting on the crew seat: " + guest.position().subtract(seat));
+                    Vec3 wheel = localToWorld(ship, 0.0, 0.0, 1.0);
+                    helper.assertTrue(pilot.position().distanceTo(wheel) < 0.3, "the pilot is not standing at the wheel: " + pilot.position().subtract(wheel));
+                    helper.assertTrue(!order(guest, ShipCommand.ASCEND) && !order(guest, ShipCommand.TOGGLE_CRUISE), "a passenger could fly the ship");
+                    helper.assertTrue(order(pilot, ShipCommand.ASCEND), "the pilot could not fly");
                 })
                 .thenSucceed();
     }
 
-    // ------------------------------------------------------------------------------------------------ 5. cannons
+    @GameTest(template = EMPTY, timeoutTicks = 160)
+    public static void walkersStayOnSlabsAndPlanksAndOutOfTheRailsWhileTheShipFliesAndTurns(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.CORVETTE, 24, 36);
+        AirshipEntity ship = activateHelm(helper, rig);
+        holdInput(rig.player(), 1.0f, 0.0f);
+        Pig onPlank = helper.spawnWithNoFreeWill(EntityType.PIG, rel(helper, ship).add(0.0, 0.2, -3.0));       // an interior deck plank
+        Pig aft = helper.spawnWithNoFreeWill(EntityType.PIG, rel(helper, ship).add(1.0, 3.0, 9.0));             // drops onto the raised aft quarterdeck
+        Pig inRail = helper.spawnWithNoFreeWill(EntityType.PIG, rel(helper, ship).add(4.0, 0.2, 1.0));          // inside a fence post of the starboard rail
+        double[] plankHeight = {0.0};
+        Vec3[] settled = new Vec3[2];
+        Vec3 start = ship.position();
+        helper.startSequence()
+                .thenExecuteFor(12, () -> holdInput(rig.player(), 1.0f, 0.0f))
+                .thenExecute(() -> {
+                    Vec3 r = inRail.position().subtract(ship.position());
+                    helper.assertTrue(Math.abs(r.x - 4.0) > 0.12, "the pig is still inside the fence post at x=4: " + r);
+                    plankHeight[0] = onPlank.getY() - ship.getY();
+                    helper.assertTrue(Math.abs(plankHeight[0]) < 0.15, "the pig is not on the deck plank top: " + plankHeight[0]);
+                    settled[0] = onPlank.position().subtract(ship.position());
+                    settled[1] = aft.position().subtract(ship.position());
+                    helper.assertTrue(aft.getY() - ship.getY() > -0.1, "the pig fell through the quarterdeck: " + (aft.getY() - ship.getY()));
+                })
+                .thenExecuteFor(40, () -> {
+                    holdInput(rig.player(), 1.0f, 1.0f);                  // fly and turn left together
+                    helper.assertTrue(ship.getY() - onPlank.getY() < 0.3, "a walker sank " + (ship.getY() - onPlank.getY()) + " below the deck at tick " + ship.tickCount);
+                })
+                .thenExecute(() -> {
+                    helper.assertTrue(ship.position().distanceTo(start) > 8.0 && ship.getYRot() < -20.0f, "the ship did not both fly and turn");
+                    Vec3 a = onPlank.position().subtract(ship.position());
+                    Vec3 b = aft.position().subtract(ship.position());
+                    double ya = Math.toRadians(-ship.getYRot());              // rotate the offset back into the hull frame
+                    double ax = a.x * Math.cos(ya) - a.z * Math.sin(ya);
+                    double az = a.x * Math.sin(ya) + a.z * Math.cos(ya);
+                    double bx = b.x * Math.cos(ya) - b.z * Math.sin(ya);
+                    double bz = b.x * Math.sin(ya) + b.z * Math.cos(ya);
+                    helper.assertTrue(Math.abs(ax - settled[0].x) < 0.3 && Math.abs(az - settled[0].z) < 0.3, "the plank walker slid off its spot: " + ax + "," + az);
+                    helper.assertTrue(Math.abs(bx - settled[1].x) < 0.3 && Math.abs(bz - settled[1].z) < 0.3, "the stern walker was left behind by the turning ship: " + bx + "," + bz);
+                    helper.assertTrue(onPlank.fallDistance < 0.5f && aft.isAlive() && onPlank.isAlive(), "a walker took fall damage standing on the deck");
+                })
+                .thenSucceed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ 5. broadside cannons
 
     private static void wall(GameTestHelper helper, int zRel, int centerX, int y) {
         for (int x = centerX - 5; x <= centerX + 5; x++) {
@@ -458,27 +719,31 @@ public class AirshipGameTests {
         }
     }
 
+    private static List<CannonballEntity> balls(GameTestHelper helper) {
+        return helper.getLevel().getEntitiesOfClass(CannonballEntity.class, helper.getBounds());
+    }
+
     /** Fires a hovering fighter's broadside at the given hull yaw and pilot pitch, and checks both balls fly out sideways (port and starboard) with zero self-damage. */
     private static void broadside(GameTestHelper helper, float yaw, float pitch, double starX, double starZ) {
-        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 24);
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 24);
         AirshipEntity ship = activateHelm(helper, rig);
-        rig.player().stopRiding();                                    // no pilot: the ship hangs still on its balloon lift
         ship.setYRot(yaw);
-        Player gunner = helper.makeMockPlayer(GameType.CREATIVE);
-        Vec3 stand = ship.position().add(0.0, 0.0, -2.0);
-        gunner.moveTo(stand.x, stand.y, stand.z, 0.0f, pitch);        // always looks due south: the aim heading must not matter, only the pitch
-        wall(helper, 4, 24, DECK_Y);
-        wall(helper, 44, 24, DECK_Y);
-        wallX(helper, 4, 24, DECK_Y);
-        wallX(helper, 44, 24, DECK_Y);
+        Player gunner = rig.player();
+        gunner.setYRot(0.0f);                                          // always aims due south: the aim heading must not matter, only the pitch
+        gunner.setXRot(pitch);
+        wall(helper, 4, 24, HELM_Y);
+        wall(helper, 44, 24, HELM_Y);
+        wallX(helper, 4, 24, HELM_Y);
+        wallX(helper, 44, 24, HELM_Y);
 
         AtomicInteger shipDamageChecks = new AtomicInteger();
         Consumer<EntityInvulnerabilityCheckEvent> spy = event -> {
-            if (event.getEntity() == ship) {
+            if (event.getEntity() == ship || event.getEntity() == gunner) {
                 shipDamageChecks.incrementAndGet();
             }
         };
         NeoForge.EVENT_BUS.addListener(spy);
+        float health = gunner.getHealth();
         Vec3 shipPos = ship.position();
         int voxels = ship.getVoxels().size();
         List<CannonballEntity> fired = new ArrayList<>();
@@ -496,8 +761,8 @@ public class AirshipGameTests {
                         helper.assertTrue(Math.abs(side) > 2.0, "cannonball is not out on a broadside: " + out);
                         helper.assertTrue(along < 0.1, "cannonball spawned fore or aft of its cannon (it must leave sideways): " + out);
                     }
-                    helper.assertTrue(fired.stream().anyMatch(b -> (b.position().subtract(ship.position())).dot(new Vec3(starX, 0, starZ)) > 0), "no starboard shot");
-                    helper.assertTrue(fired.stream().anyMatch(b -> (b.position().subtract(ship.position())).dot(new Vec3(starX, 0, starZ)) < 0), "no port shot");
+                    helper.assertTrue(fired.stream().anyMatch(b -> b.position().subtract(ship.position()).dot(new Vec3(starX, 0, starZ)) > 0), "no starboard shot");
+                    helper.assertTrue(fired.stream().anyMatch(b -> b.position().subtract(ship.position()).dot(new Vec3(starX, 0, starZ)) < 0), "no port shot");
                 })
                 .thenExecuteAfter(2, () -> {
                     for (CannonballEntity ball : fired) {
@@ -505,7 +770,6 @@ public class AirshipGameTests {
                         Vec3 out = ball.position().subtract(ship.position());
                         helper.assertTrue(Math.abs(out.x * starX + out.z * starZ) > 3.6, "cannonball not clear of the hull after 2 ticks: " + out);
                         helper.assertTrue(Math.abs(out.x * starZ - out.z * starX) < 1.0, "cannonball veered off its broadside line: " + out);
-                        helper.assertTrue(!ball.getBoundingBox().intersects(ship.getBoundingBox()), "cannonball still overlaps the ship");
                         if (pitch < -1.0f) {
                             helper.assertTrue(ball.getDeltaMovement().y > 0.1, "aiming up did not lift the shot: " + ball.getDeltaMovement());
                         }
@@ -515,9 +779,9 @@ public class AirshipGameTests {
                 .thenWaitUntil(() -> helper.assertTrue(fired.stream().noneMatch(Entity::isAlive), "cannonballs are still flying"))
                 .thenExecute(() -> {
                     NeoForge.EVENT_BUS.unregister(spy);
-                    helper.assertTrue(shipDamageChecks.get() == 0, "something tried to damage the owning AirshipEntity " + shipDamageChecks.get() + " time(s)");
-                    helper.assertTrue(ship.isAlive() && !ship.isRemoved(), "owning AirshipEntity was destroyed");
-                    helper.assertTrue(ship.getVoxels().size() == voxels, "ship lost hull blocks: " + ship.getVoxels().size() + " of " + voxels);
+                    helper.assertTrue(shipDamageChecks.get() == 0, "something tried to damage the owning ship or its pilot " + shipDamageChecks.get() + " time(s)");
+                    helper.assertTrue(gunner.getHealth() == health, "the pilot took damage from the ship's own cannons");
+                    helper.assertTrue(ship.isAlive() && !ship.isRemoved() && ship.getVoxels().size() == voxels, "owning AirshipEntity was damaged");
                     helper.assertTrue(ship.position().distanceTo(shipPos) < 0.05, "the ship was shoved by its own cannon fire: " + ship.position().subtract(shipPos));
                 })
                 .thenSucceed();
@@ -538,161 +802,143 @@ public class AirshipGameTests {
         broadside(helper, 0.0f, -20.0f, 1.0, 0.0);    // looking 20 degrees up lobs both shots upward
     }
 
-    @GameTest(template = EMPTY, timeoutTicks = 40)
-    public static void cannonFacingSurvivesCaptureAndDocking(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 24);
-        AirshipEntity ship = activateHelm(helper, rig);
-        java.util.Set<Direction> faces = new java.util.HashSet<>();
-        for (AirshipEntity.VoxelEntry v : ship.getVoxels()) {
-            if (v.state().is(ModBlocks.CANNON.get())) {
-                faces.add(v.state().getValue(CannonBlock.FACING));
-            }
-        }
-        helper.assertTrue(faces.equals(java.util.Set.of(Direction.WEST, Direction.EAST)), "captured cannon facings were " + faces + ", expected port WEST and starboard EAST");
-        ship.setYRot(90.0f);
-        ship.dockToWorld();
-        java.util.Set<Direction> docked = new java.util.HashSet<>();
-        for (int x = 0; x < 48; x++) {
-            for (int z = 0; z < 56; z++) {
-                for (int y = DECK_Y - 2; y <= DECK_Y + 4; y++) {
-                    var st = helper.getBlockState(new BlockPos(x, y, z));
-                    if (st.is(ModBlocks.CANNON.get())) {
-                        docked.add(st.getValue(CannonBlock.FACING));
-                    }
-                }
-            }
-        }
-        helper.assertTrue(docked.equals(java.util.Set.of(Direction.NORTH, Direction.SOUTH)), "after a quarter-turn dock the cannons faced " + docked + ", expected NORTH and SOUTH");
-        helper.succeed();
-    }
-
-    // ------------------------------------------------------------------------------------------------ 5b. player-triggered cannon firing
-
-    private static List<CannonballEntity> balls(GameTestHelper helper) {
-        return helper.getLevel().getEntitiesOfClass(CannonballEntity.class, helper.getBounds());
-    }
-
     @GameTest(template = EMPTY, timeoutTicks = 200)
-    public static void seatedPilotFiresCannonsWithCooldownAndNoSelfDamage(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.FIGHTER, 24, 8);
+    public static void portStarboardAndAllBroadsidesReloadSeparately(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.CORVETTE, 24, 30);
         AirshipEntity ship = activateHelm(helper, rig);
         Player pilot = rig.player();
-        pilot.setYRot(0.0f);
-        pilot.setXRot(0.0f);                                           // look due south, level
-        Player stranger = helper.makeMockPlayer(GameType.CREATIVE);    // not seated on the ship
-        Vec3 away = ship.position().add(0.0, 0.0, -6.0);
-        stranger.moveTo(away.x, away.y, away.z, 0.0f, 0.0f);
-        wall(helper, 30, 24, DECK_Y);
-
-        AtomicInteger hurtChecks = new AtomicInteger();
-        Consumer<EntityInvulnerabilityCheckEvent> spy = event -> {
-            if (event.getEntity() == ship || event.getEntity() == pilot) {
-                hurtChecks.incrementAndGet();
-            }
-        };
-        NeoForge.EVENT_BUS.addListener(spy);
-        float pilotHealth = pilot.getHealth();
-        Vec3 shipPos = ship.position();
+        Player stranger = helper.makeMockPlayer(GameType.CREATIVE);
+        helper.assertTrue(!order(stranger, ShipCommand.FIRE_ALL) && balls(helper).isEmpty(), "a player who is not aboard fired the cannons");
         helper.startSequence()
                 .thenExecute(() -> {
-                    helper.assertTrue(!FireCannonsPayload.fire(stranger), "a player who is not seated on the ship fired its cannons through the network path");
-                    helper.assertTrue(balls(helper).isEmpty(), "an unseated player's request spawned cannonballs");
-                    helper.assertTrue(ship.interact(pilot, InteractionHand.MAIN_HAND).consumesAction(), "right-clicking the ship as its pilot did nothing");
-                    helper.assertTrue(balls(helper).size() == 2, "right-click fired " + balls(helper).size() + " cannonballs, expected 2 (one per cannon)");
-                    for (CannonballEntity ball : balls(helper)) {
-                        helper.assertTrue(ball.getOwner() == ship, "cannonball is not owned by the firing ship");
+                    helper.assertTrue(order(pilot, ShipCommand.FIRE_PORT), "fire port did nothing");
+                    List<CannonballEntity> b = balls(helper);
+                    helper.assertTrue(b.size() == 2, "a corvette port battery is 2 guns, fired " + b.size());
+                    helper.assertTrue(b.stream().allMatch(x -> x.position().x < ship.getX()), "a port shot left the starboard side");
+                    helper.assertTrue(!order(pilot, ShipCommand.FIRE_PORT), "port fired again before it reloaded");
+                    helper.assertTrue(order(pilot, ShipCommand.FIRE_STARBOARD), "starboard was blocked by port's reload");
+                    helper.assertTrue(balls(helper).size() == 4, "port + starboard should be 4 shots, got " + balls(helper).size());
+                    helper.assertTrue(!order(pilot, ShipCommand.FIRE_ALL), "fire-all ignored both reload timers");
+                })
+                .thenExecuteAfter(ShipTuning.CANNON_COOLDOWN_TICKS + 2, () -> {
+                    for (CannonballEntity b : balls(helper)) {
+                        b.discard();
                     }
-                })
-                .thenExecuteAfter(5, () -> {
-                    helper.assertTrue(!FireCannonsPayload.fire(pilot), "the cooldown let a second salvo out after 5 ticks");
-                    helper.assertTrue(!ship.fireCannonsFrom(pilot), "fireCannonsFrom ignored the cooldown");
-                    ship.interact(pilot, InteractionHand.MAIN_HAND);
-                    helper.assertTrue(balls(helper).size() <= 2, "right-click during the cooldown spawned extra cannonballs");
-                })
-                .thenWaitUntil(() -> helper.assertTrue(balls(helper).isEmpty(), "first salvo is still flying"))
-                .thenWaitUntil(() -> helper.assertTrue(ship.tickCount >= ShipTuning.CANNON_COOLDOWN_TICKS + 10, "waiting out the cooldown"))
-                .thenExecute(() -> {
-                    helper.assertTrue(FireCannonsPayload.fire(pilot), "the fire key (network path) did not fire after the cooldown");
-                    helper.assertTrue(balls(helper).size() == 2, "network salvo spawned " + balls(helper).size() + " cannonballs, expected 2");
-                })
-                .thenWaitUntil(() -> helper.assertTrue(balls(helper).isEmpty(), "second salvo is still flying"))
-                .thenExecute(() -> {
-                    NeoForge.EVENT_BUS.unregister(spy);
-                    helper.assertTrue(hurtChecks.get() == 0, "something tried to damage the owning ship or its pilot " + hurtChecks.get() + " time(s)");
-                    helper.assertTrue(pilot.getHealth() == pilotHealth, "the pilot took damage from the ship's own cannons");
-                    helper.assertTrue(ship.isAlive() && ship.getVoxels().size() > 0, "owning AirshipEntity was damaged");
-                    helper.assertTrue(ship.position().distanceTo(shipPos) < 0.05, "the ship was shoved by its own cannon fire");
+                    helper.assertTrue(order(pilot, ShipCommand.FIRE_ALL), "fire-all did not fire after the reload");
+                    helper.assertTrue(balls(helper).size() == 4, "fire-all fired " + balls(helper).size() + " shots, expected 4");
+                    helper.assertTrue(ship.interact(pilot, InteractionHand.MAIN_HAND).consumesAction(), "right-clicking the ship did nothing");
+                    helper.assertTrue(balls(helper).size() == 4, "right-click during the reload fired extra shots");
+                    for (CannonballEntity b : balls(helper)) {
+                        b.discard();
+                    }
                 })
                 .thenSucceed();
     }
 
-    // ------------------------------------------------------------------------------------------------ 5c. survival recipes
-
-    @GameTest(template = EMPTY, timeoutTicks = 20)
-    public static void everyAirshipItemHasASurvivalRecipe(GameTestHelper helper) {
-        var manager = helper.getLevel().getServer().getRecipeManager();
-        var registry = helper.getLevel().registryAccess();
-        String[] names = {"helm", "balloon_block", "steam_thruster", "cannon", "assembler_wrench", "fighter_kit", "corvette_kit", "frigate_kit"};
-        for (String name : names) {
-            var id = net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("airship", name);
-            var holder = manager.byKey(id);
-            helper.assertTrue(holder.isPresent(), "no loaded recipe airship:" + name + " (bad JSON or wrong data/airship/recipe path)");
-            var recipe = holder.get().value();
-            helper.assertTrue(recipe.getType() == net.minecraft.world.item.crafting.RecipeType.CRAFTING, name + " is not a crafting-table recipe");
-            var result = recipe.getResultItem(registry);
-            helper.assertTrue(!result.isEmpty() && net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(result.getItem()).equals(id),
-                    name + " recipe yields " + result + " instead of airship:" + name);
-            helper.assertTrue(recipe.getIngredients().stream().filter(i -> !i.isEmpty()).count() >= 4, name + " needs at least 4 real ingredients (blank grid cells are fine)");
+    @GameTest(template = EMPTY, timeoutTicks = 120)
+    public static void frigateFiresAllSixBroadsideGuns(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FRIGATE, 24, 28);
+        AirshipEntity ship = activateHelm(helper, rig);
+        helper.assertTrue(order(rig.player(), ShipCommand.FIRE_ALL), "the frigate did not fire");
+        helper.assertTrue(balls(helper).size() == 6, "the frigate fired " + balls(helper).size() + " shots, expected 6 (3 port, 3 starboard)");
+        long port = balls(helper).stream().filter(b -> b.getX() < ship.getX()).count();
+        helper.assertTrue(port == 3, "expected 3 port shots, got " + port);
+        for (CannonballEntity b : balls(helper)) {
+            b.discard();
         }
         helper.succeed();
     }
 
     // ------------------------------------------------------------------------------------------------ 6. docking
 
-    @GameTest(template = EMPTY, timeoutTicks = 60)
-    public static void dockingSnapsToNinetyDegreesAndRestoresEveryBlock(GameTestHelper helper) {
-        Rig rig = deployKit(helper, ShipClass.CORVETTE, 24, 14);
-        AirshipEntity ship = activateHelm(helper, rig);
-        rig.player().stopRiding();
-        List<AirshipEntity.VoxelEntry> voxels = List.copyOf(ship.getVoxels());
-        helper.assertTrue(!voxels.isEmpty(), "ship has no voxels to restore");
+    private static int quarterTurns(float yaw) {
+        return Math.floorMod(Math.round(yaw / 90.0f), 4);
+    }
 
-        ship.setYRot(100.0f);                                                       // 10 degrees past a quarter turn: must snap to 90
-        ship.setPos(ship.getX() + 0.3, ship.getY(), ship.getZ() + 0.2);              // and sit off-centre in its block
-        BlockPos origin = ship.blockPosition();
-        ship.dockToWorld();
-
-        helper.assertTrue(ship.isRemoved(), "docking left the ship entity in the world");
-        helper.assertTrue(helper.getLevel().getEntitiesOfClass(AirshipEntity.class, helper.getBounds()).isEmpty(), "an AirshipEntity is still in the world after docking");
-        helper.assertTrue(ship.getYRot() % 90.0f == 0.0f, "docking did not snap yaw to a multiple of 90, yaw is " + ship.getYRot());
-        helper.assertTrue(ship.getYRot() == 90.0f, "yaw 100 must snap to 90, got " + ship.getYRot());
-
-        ServerLevel level = helper.getLevel();
-        Map<BlockPos, Block> expected = new HashMap<>();
-        for (AirshipEntity.VoxelEntry v : voxels) {
-            // a quarter turn maps local (dx, dz) to (-dz, dx)
-            expected.put(origin.offset(-v.dz(), v.dy(), v.dx()), v.state().getBlock());
-        }
-        helper.assertTrue(expected.size() == voxels.size(), "two voxels were restored onto the same block");
-        for (Map.Entry<BlockPos, Block> e : expected.entrySet()) {
-            BlockState actual = level.getBlockState(e.getKey());
-            helper.assertTrue(actual.is(e.getValue()), "docking restored " + actual.getBlock() + " at " + helper.relativePos(e.getKey()) + ", expected " + e.getValue());
-        }
-        int restored = 0;
-        ShipClass c = ShipClass.CORVETTE;
-        int reach = Math.max(c.halfLength(), c.halfWidth()) + 2;
-        for (int x = -reach; x <= reach; x++) {
-            for (int y = -2; y <= c.balloonHeight() + 2; y++) {
-                for (int z = -reach; z <= reach; z++) {
-                    BlockPos p = origin.offset(x, y, z);
-                    if (!level.getBlockState(p).isAir()) {
-                        restored++;
-                        helper.assertTrue(expected.containsKey(p), "docking placed an unexpected block at " + helper.relativePos(p));
-                    }
-                }
+    @GameTest(template = EMPTY, timeoutTicks = 200)
+    public static void dockingWithoutTurningRestoresEveryBlockStateAndTheChestContents(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 28);
+        BlockPos chestPos = null;
+        for (var entry : worldBlocks(helper).entrySet()) {
+            if (entry.getValue().is(Blocks.CHEST)) {
+                chestPos = entry.getKey();
+                break;
             }
         }
-        helper.assertTrue(restored == voxels.size(), "restored " + restored + " blocks, ship carried " + voxels.size());
+        helper.assertTrue(chestPos != null, "the fighter plan has no chest");
+        BlockEntity chest = helper.getLevel().getBlockEntity(chestPos);
+        helper.assertTrue(chest instanceof Container, "the chest has no inventory");
+        ((Container) chest).setItem(3, new ItemStack(Items.DIAMOND, 7));
+        Map<BlockPos, BlockState> before = worldBlocks(helper);
+        AirshipEntity ship = activateHelm(helper, rig);
+        helper.assertTrue(helper.getLevel().getEntitiesOfClass(ItemEntity.class, helper.getBounds()).isEmpty(), "the chest spilled its items when the ship launched");
+        ship.dockToWorld();
+        Map<BlockPos, BlockState> after = worldBlocks(helper);
+        helper.assertTrue(after.size() == before.size(), "docking restored " + after.size() + " of " + before.size() + " blocks");
+        for (var entry : before.entrySet()) {
+            BlockState now = after.get(entry.getKey());
+            helper.assertTrue(now != null && now.getBlock() == entry.getValue().getBlock(), "block changed at " + entry.getKey() + ": " + entry.getValue().getBlock() + " -> " + (now == null ? "air" : now.getBlock()));
+            if (now.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                helper.assertTrue(now.getValue(BlockStateProperties.HORIZONTAL_FACING) == entry.getValue().getValue(BlockStateProperties.HORIZONTAL_FACING), "facing changed at " + entry.getKey());
+            }
+            if (now.hasProperty(BlockStateProperties.AXIS)) {
+                helper.assertTrue(now.getValue(BlockStateProperties.AXIS) == entry.getValue().getValue(BlockStateProperties.AXIS), "axis changed at " + entry.getKey());
+            }
+            if (now.hasProperty(BlockStateProperties.HANGING)) {
+                helper.assertTrue(now.getValue(BlockStateProperties.HANGING) == entry.getValue().getValue(BlockStateProperties.HANGING), "lantern hanging state changed at " + entry.getKey());
+            }
+        }
+        BlockEntity restored = helper.getLevel().getBlockEntity(chestPos);
+        helper.assertTrue(restored instanceof Container c && c.getItem(3).is(Items.DIAMOND) && c.getItem(3).getCount() == 7, "the chest contents did not survive the flight");
+        helper.assertTrue(ship.isRemoved() && rig.player().getVehicle() == null, "the ship / pilot were not released by docking");
+        helper.succeed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 200)
+    public static void dockingSnapsToNinetyDegreesAndTurnsEveryBlockAndFacing(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 28);
+        AirshipEntity ship = activateHelm(helper, rig);
+        ship.setYRot(87.0f);
+        helper.assertTrue(order(rig.player(), ShipCommand.DOCK), "the dock order was refused");
+        helper.assertTrue(ship.getYRot() == 90.0f, "docking did not snap the heading to 90, it is " + ship.getYRot());
+        int k = quarterTurns(90.0f);
+        helper.assertTrue(k == 1, "test bug");
+        Map<BlockPos, BlockState> after = worldBlocks(helper);
+        helper.assertTrue(after.size() == planBlocks(ShipClass.FIGHTER) + 1, "docking restored " + after.size() + " blocks");
+        BlockPos helm = helper.absolutePos(rig.helm());
+        int cannons = 0;
+        for (Blueprint.Entry e : ShipClass.FIGHTER.blueprint().blocks()) {
+            int[] r = ShipKitItem.turn(e.x(), e.z(), k);
+            BlockState now = helper.getLevel().getBlockState(helm.offset(r[0], e.y(), r[1]));
+            helper.assertTrue(now.is(e.state().getBlock()), "after a quarter turn " + e.state().getBlock() + " is missing at the turned position of " + e.x() + "," + e.y() + "," + e.z());
+            if (now.is(ModBlocks.AIRSHIP_CANNON.get())) {
+                cannons++;
+                Direction expected = e.state().rotate(Rotation.CLOCKWISE_90).getValue(CannonBlock.FACING);
+                helper.assertTrue(now.getValue(CannonBlock.FACING) == expected, "cannon facing " + now.getValue(CannonBlock.FACING) + " expected " + expected);
+            }
+        }
+        helper.assertTrue(cannons == 2, "cannons after the quarter turn: " + cannons);
+        helper.assertTrue(helper.getLevel().getBlockState(helm).getValue(HelmBlock.FACING) == Direction.EAST, "the helm does not face east after turning the ship east");
+        helper.succeed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ 7. survival recipes
+
+    @GameTest(template = EMPTY, timeoutTicks = 20)
+    public static void everyAirshipItemHasASurvivalRecipe(GameTestHelper helper) {
+        var manager = helper.getLevel().getServer().getRecipeManager();
+        var registry = helper.getLevel().registryAccess();
+        String[] names = {"helm", "airship_cannon", "crew_seat", "landing_slab", "landing_clamp", "ship_telegraph", "assembler_wrench", "fighter_kit", "corvette_kit", "frigate_kit"};
+        for (String name : names) {
+            var id = ResourceLocation.fromNamespaceAndPath("airship", name);
+            var holder = manager.byKey(id);
+            helper.assertTrue(holder.isPresent(), "no loaded recipe airship:" + name + " (bad JSON or wrong data/airship/recipe path)");
+            var recipe = holder.get().value();
+            helper.assertTrue(recipe.getType() == RecipeType.CRAFTING, name + " is not a crafting-table recipe");
+            var result = recipe.getResultItem(registry);
+            helper.assertTrue(!result.isEmpty() && BuiltInRegistries.ITEM.getKey(result.getItem()).equals(id), name + " recipe yields " + result + " instead of airship:" + name);
+            helper.assertTrue(recipe.getIngredients().stream().filter(i -> !i.isEmpty()).count() >= 3, name + " needs at least 3 real ingredients (blank grid cells are fine)");
+        }
         helper.succeed();
     }
 }

@@ -1,10 +1,12 @@
 {
   "mcpServers": {
-    "bedrock-forge": {
-      "command": "python",
-      "args": ["-m", "bedrock_forge_mcp.server"],
+    "java-forge": {
+      "command": "java-forge-mcp",
+      "args": [],
       "env": {
-        "BEDROCK_FORGE_AI_FAMILY": "antigravity"
+        "JAVA_FORGE_TARGET": "minecraft_java_1_21_1",
+        "JAVA_FORGE_REPO": "C:\\Users\\Nkara\\air-ship-java",
+        "MULE_RAG_URL": "http://127.0.0.1:8765"
       }
     }
   }
