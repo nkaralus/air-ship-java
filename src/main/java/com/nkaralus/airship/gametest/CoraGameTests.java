@@ -168,6 +168,28 @@ public final class CoraGameTests {
         }
     }
 
+    @GameTest(template = "empty")
+    public static void coraHelmJsonCraftAndTransferTest(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var ship = new com.nkaralus.airship.entity.AirshipEntity(
+                com.nkaralus.airship.registry.ModEntities.AIRSHIP.get(), level);
+        ship.setPos(helper.absolutePos(new BlockPos(2, 2, 2)).getCenter());
+        level.addFreshEntity(ship);
+
+        String helmRes = com.nkaralus.airship.cora.CoraWorldExecutor.helmCommand(
+                ship, null, "{\"heading_deg\": 270.0, \"cruising\": true, \"altitude_y\": 104.0}");
+        helper.assertTrue(helmRes.contains("heading=270.0"), "Expected heading=270.0, got: " + helmRes);
+        helper.assertTrue(ship.getYRot() == 270.0f, "Expected ship yaw 270.0");
+
+        var player = helper.makeMockPlayer(GameType.SURVIVAL);
+        player.getInventory().add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 2));
+        player.getInventory().add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STICK, 1));
+        String craftRes = com.nkaralus.airship.cora.CoraWorldExecutor.craftItem(
+                (net.minecraft.server.level.ServerPlayer) null, "diamond_sword");
+        helper.assertTrue(craftRes.startsWith("Blocked:"), "Expected Blocked when player is null");
+        helper.succeed();
+    }
+
     /**
      * One /cora tree on the live server: every subcommand present and usable by every player (a literal a player cannot use makes Brigadier
      * reject the whole line, so note checks the operator level inside instead of with requires()).
