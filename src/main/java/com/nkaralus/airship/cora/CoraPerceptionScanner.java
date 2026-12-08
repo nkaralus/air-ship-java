@@ -131,6 +131,7 @@ public final class CoraPerceptionScanner {
         if (player != null) {
             CoraContextWindow.PlayerState state = ctx.state(player.getUUID());
             view.put("last_opened_container", state.last_opened_container);
+            view.put("bobby", BobbyManager.status(player));
             view.put("recent_player_actions", state.recent_player_actions);
             view.put("current_plan", state.current_plan);
         }

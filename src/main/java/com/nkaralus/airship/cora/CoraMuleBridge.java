@@ -535,6 +535,11 @@ public final class CoraMuleBridge {
         return post(CORA_MIND_URL, ideaPayload(thought), Duration.ofSeconds(5));
     }
 
+    /** Posts a ready-made body to Cora's mind channel in Mule RAG (Bobby's memory); false when Mule is not there. */
+    public static CompletableFuture<Boolean> postMind(String json) {
+        return post(CORA_MIND_URL, json, Duration.ofSeconds(5));
+    }
+
     // ------------------------------------------------------------------------------------------------ helpers
 
     private static CompletableFuture<Boolean> post(String url, String json, Duration timeout) {

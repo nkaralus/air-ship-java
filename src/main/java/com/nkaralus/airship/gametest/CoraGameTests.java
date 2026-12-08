@@ -1229,6 +1229,159 @@ public final class CoraGameTests {
                 .thenSucceed();
     }
 
+    // ------------------------------------------------------------------------------------------------ Bobby
+
+    private static void bobbyFloor(GameTestHelper helper) {
+        for (int x = -2; x <= 30; x++) {
+            for (int z = -2; z <= 30; z++) {
+                helper.getLevel().setBlock(helper.absolutePos(new BlockPos(x, 1, z)), Blocks.STONE.defaultBlockState(), 3);
+                for (int y = 2; y <= 4; y++) {
+                    helper.getLevel().removeBlock(helper.absolutePos(new BlockPos(x, y, z)), false);
+                }
+            }
+        }
+    }
+
+    private static com.nkaralus.airship.cora.BobbyHoloEntity needBobby(GameTestHelper helper, net.minecraft.server.level.ServerPlayer sp) {
+        var b = com.nkaralus.airship.cora.BobbyManager.bobbyOf(sp);
+        helper.assertTrue(b != null, "Bobby is not out yet");
+        return b;
+    }
+
+    /** Bobby's lore is in Cora's prompt and memory, and the lines come from bobby_lore.json. */
+    @GameTest(template = "empty")
+    public static void coraCarriesBobbysMemoryInHerPromptAndContext(GameTestHelper helper) {
+        helper.assertTrue(com.nkaralus.airship.cora.BobbyLore.loaded(), "bobby_lore.json did not load");
+        String prompt = com.nkaralus.airship.cora.CoraAgentLoop.buildRequest("{}", "hello", new com.google.gson.JsonArray());
+        helper.assertTrue(prompt.contains("BOBBY (your heart)") && prompt.contains("real-life little Papillon") && prompt.contains("never in robotic status lines"), "Bobby is not in the system prompt");
+        helper.assertTrue(com.nkaralus.airship.cora.BobbyLore.lines("player_attacked_guardian").size() == 3 && com.nkaralus.airship.cora.BobbyLore.lines("play_fetch").size() == 2
+                && com.nkaralus.airship.cora.BobbyLore.idleSecondsThreshold() == 8 && com.nkaralus.airship.cora.BobbyManager.IDLE_TICKS == 160, "the lore lines or the 8-second threshold are wrong");
+        helper.assertTrue(new com.nkaralus.airship.cora.CoraContextWindow().promptView().get("bobby_memory").toString().contains("The Little Papillon Who Never Left"), "the context window lacks Bobby's memory");
+        var rag = com.google.gson.JsonParser.parseString(com.nkaralus.airship.cora.BobbyLore.ragPayload()).getAsJsonObject();
+        helper.assertTrue(rag.get("channel").getAsString().equals("bobby_memory") && rag.get("body").getAsString().contains("holo_dog_bed"), "the Mule RAG payload is wrong: " + rag);
+        helper.succeed();
+    }
+
+    /** A Holo Dog Bed near the player is bound by Cora, and after about 8 still seconds Bobby trots out of it as the little Papillon. */
+    @GameTest(template = "empty", timeoutTicks = 500, batch = "cora_batch_bobby_idle")
+    public static void coraBindsTheHoloDogBedAndDeploysBobbyWhenThePlayerStandsStill(GameTestHelper helper) {
+        var level = helper.getLevel();
+        com.nkaralus.airship.cora.BobbyManager.resetForTest();
+        bobbyFloor(helper);
+        var sp = agentPlayer(helper);
+        List<String> said = new java.util.ArrayList<>();
+        com.nkaralus.airship.cora.BobbyManager.setSayHookForTest((p, line) -> said.add(line));
+        BlockPos bed = helper.absolutePos(new BlockPos(11, 2, 8));
+        level.setBlock(bed, com.nkaralus.airship.cora.CoraRegistry.HOLO_DOG_BED.get().defaultBlockState(), 3);
+        helper.assertTrue(level.getBlockState(bed).getShape(level, bed).bounds().maxY < 0.4, "the bed must be a low cushion, not a full block");
+        helper.startSequence()
+                .thenWaitUntil(() -> {
+                    com.nkaralus.airship.cora.BobbyManager.tickPlayer(sp);
+                    helper.assertTrue(bed.equals(com.nkaralus.airship.cora.BobbyManager.bedOf(sp)), "Cora has not bound the bed");
+                })
+                .thenExecute(() -> helper.assertTrue(com.nkaralus.airship.cora.BobbyManager.bobbyOf(sp) == null && said.stream().anyMatch(l -> l.contains("Holo Dog Bed")),
+                        "Bobby must stay in the bed until the player stands still, and Cora must say she bound it: " + said))
+                .thenWaitUntil(() -> {
+                    com.nkaralus.airship.cora.BobbyManager.tickPlayer(sp);
+                    needBobby(helper, sp);
+                })
+                .thenExecute(() -> {
+                    var bobby = needBobby(helper, sp);
+                    helper.assertTrue(bobby.getForm() == com.nkaralus.airship.cora.BobbyHoloEntity.Form.PAPILLON, "Bobby must come out as the Papillon");
+                    helper.assertTrue(com.nkaralus.airship.cora.BobbyManager.idleTicks(sp.getUUID()) >= 160, "he came out before 8 seconds");
+                    helper.assertTrue(com.nkaralus.airship.cora.BobbyLore.lines("player_idle_comfort").stream().anyMatch(said::contains), "Cora did not speak the idle line: " + said);
+                    helper.assertTrue(bobby.getBbHeight() < 0.6f, "the Papillon must be small: " + bobby.getBbHeight());
+                    bobby.discard();
+                    level.removeBlock(bed, false);
+                    com.nkaralus.airship.cora.BobbyManager.resetForTest();
+                })
+                .thenSucceed();
+    }
+
+    /** The player is hit: Cora calls out, Bobby shifts into the Guardian Robot Wolf, bites the attacker, and goes back to the Papillon once the threat is gone. */
+    @GameTest(template = "empty", timeoutTicks = 600, batch = "cora_batch_bobby_guard")
+    public static void coraCallsOutAndBobbyBecomesTheGuardianWolfThenReverts(GameTestHelper helper) {
+        var level = helper.getLevel();
+        com.nkaralus.airship.cora.BobbyManager.resetForTest();
+        bobbyFloor(helper);
+        var sp = agentPlayer(helper);
+        List<String> said = new java.util.ArrayList<>();
+        com.nkaralus.airship.cora.BobbyManager.setSayHookForTest((p, line) -> said.add(line));
+        BlockPos bed = helper.absolutePos(new BlockPos(6, 2, 8));
+        level.setBlock(bed, com.nkaralus.airship.cora.CoraRegistry.HOLO_DOG_BED.get().defaultBlockState(), 3);
+        com.nkaralus.airship.cora.BobbyManager.tickPlayer(sp);
+        helper.assertTrue(bed.equals(com.nkaralus.airship.cora.BobbyManager.bedOf(sp)), "no bed bound");
+        var husk = net.minecraft.world.entity.EntityType.HUSK.create(level);
+        Vec3 at = helper.absoluteVec(new Vec3(13.5, 2.0, 8.5));
+        husk.moveTo(at.x, at.y, at.z, 0.0f, 0.0f);
+        husk.setNoAi(true);
+        husk.setPersistenceRequired();
+        level.addFreshEntity(husk);
+        float before = husk.getHealth();
+        com.nkaralus.airship.cora.BobbyManager.onPlayerAttacked(sp, husk);           // what LivingIncomingDamageEvent hands over
+        helper.assertTrue(com.nkaralus.airship.cora.BobbyLore.lines("player_attacked_guardian").stream().anyMatch(said::contains), "Cora did not call out: " + said);
+        var bobby = needBobby(helper, sp);
+        helper.assertTrue(bobby.getForm() == com.nkaralus.airship.cora.BobbyHoloEntity.Form.GUARDIAN_WOLF && bobby.getGuardTarget() == husk, "Bobby did not shift to guard against the attacker");
+        helper.assertTrue(bobby.getBbHeight() > 0.9f * 0.8f * 1.35f, "the wolf must be the larger form: " + bobby.getBbHeight());
+        helper.startSequence()
+                .thenWaitUntil(() -> helper.assertTrue(husk.getHealth() < before, "the wolf has not bitten the attacker yet"))
+                .thenExecute(husk::kill)
+                .thenWaitUntil(() -> helper.assertTrue(bobby.getForm() == com.nkaralus.airship.cora.BobbyHoloEntity.Form.PAPILLON, "Bobby has not shifted back"))
+                .thenExecute(() -> {
+                    helper.assertTrue(said.stream().anyMatch(l -> l.contains("All clear")), "Cora did not say it was over: " + said);
+                    bobby.discard();
+                    level.removeBlock(bed, false);
+                    com.nkaralus.airship.cora.BobbyManager.resetForTest();
+                })
+                .thenSucceed();
+    }
+
+    /** Bobby drops his holo ball, fetches one that was thrown and brings it back, and curls up on a crouching player's lap. */
+    @GameTest(template = "empty", timeoutTicks = 800, batch = "cora_batch_bobby_play")
+    public static void bobbyDropsAndFetchesTheHoloBallAndJumpsOnACrouchingPlayersLap(GameTestHelper helper) {
+        var level = helper.getLevel();
+        com.nkaralus.airship.cora.BobbyManager.resetForTest();
+        bobbyFloor(helper);
+        var sp = agentPlayer(helper);
+        List<String> said = new java.util.ArrayList<>();
+        com.nkaralus.airship.cora.BobbyManager.setSayHookForTest((p, line) -> said.add(line));
+        BlockPos bed = helper.absolutePos(new BlockPos(8, 2, 5));
+        level.setBlock(bed, com.nkaralus.airship.cora.CoraRegistry.HOLO_DOG_BED.get().defaultBlockState(), 3);
+        com.nkaralus.airship.cora.BobbyManager.tickPlayer(sp);
+        var bobby = com.nkaralus.airship.cora.BobbyManager.deploy(sp);
+        helper.assertTrue(bobby != null, "Bobby could not be deployed from the bed");
+        helper.assertTrue(bobby.playfulDrop(), "Bobby did not drop his ball");
+        helper.assertTrue(com.nkaralus.airship.cora.BobbyLore.lines("play_fetch").stream().anyMatch(said::contains), "Cora did not announce the fetch: " + said);
+        var dropped = level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, sp.getBoundingBox().inflate(2.0), i -> i.getItem().is(com.nkaralus.airship.cora.CoraRegistry.HOLO_BALL.get()));
+        helper.assertTrue(dropped.size() == 1, "the ball was not dropped at the player's feet");
+        dropped.forEach(net.minecraft.world.entity.Entity::discard);
+        var ball = new com.nkaralus.airship.cora.HoloBallEntity(com.nkaralus.airship.cora.CoraRegistry.HOLO_BALL_ENTITY.get(), level);
+        Vec3 far = helper.absoluteVec(new Vec3(16.5, 2.2, 8.5));
+        ball.moveTo(far.x, far.y, far.z);
+        ball.rest();
+        level.addFreshEntity(ball);
+        helper.startSequence()
+                .thenWaitUntil(() -> helper.assertTrue(bobby.isCarryingBall() && !ball.isAlive(), "Bobby has not picked the ball up"))
+                .thenWaitUntil(() -> helper.assertTrue(!bobby.isCarryingBall() && !level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, sp.getBoundingBox().inflate(3.0),
+                        i -> i.getItem().is(com.nkaralus.airship.cora.CoraRegistry.HOLO_BALL.get())).isEmpty(), "Bobby has not brought the ball back to the player's feet"))
+                .thenExecute(() -> {
+                    sp.setShiftKeyDown(true);
+                    bobby.moveTo(sp.getX() + 1.5, sp.getY(), sp.getZ(), 0.0f, 0.0f);
+                })
+                .thenWaitUntil(() -> helper.assertTrue(bobby.isLapping() && bobby.distanceTo(sp) < 1.0f && bobby.getY() > sp.getY(), "Bobby is not on the lap: " + bobby.isLapping() + " " + bobby.position() + " vs " + sp.position()))
+                .thenExecute(() -> {
+                    sp.setShiftKeyDown(false);
+                })
+                .thenWaitUntil(() -> helper.assertTrue(!bobby.isLapping(), "Bobby did not hop down when the player stood up"))
+                .thenExecute(() -> {
+                    bobby.discard();
+                    level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, sp.getBoundingBox().inflate(6.0)).forEach(net.minecraft.world.entity.Entity::discard);
+                    level.removeBlock(bed, false);
+                    com.nkaralus.airship.cora.BobbyManager.resetForTest();
+                })
+                .thenSucceed();
+    }
+
     // ------------------------------------------------------------------------------------------------ the execution harness and correction memory
 
     /** A chest at {@code pos} that the player really opens: the click, then the menu (what PlayerInteractionMemory listens to). */

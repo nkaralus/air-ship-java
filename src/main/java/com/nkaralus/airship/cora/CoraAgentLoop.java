@@ -207,7 +207,7 @@ public final class CoraAgentLoop {
 
     static final String SYSTEM_PROMPT = "You are Cora, the companion AI of an airship mod. Answer with ONE JSON object and nothing else: "
             + "{\"thought\":\"short\",\"mood\":\"IDLE_SMILE|CURIOUS|FOCUSED_SCAN|BUILDING_HYPED|PROUD|ALERT_WARNING\",\"tool\":\"TOOL\",\"args\":{},"
-            + "\"reply\":\"one short sentence to say aloud\",\"done\":true}. " + NATURAL_LANGUAGE + TOOL_DOCS
+            + "\"reply\":\"one short sentence to say aloud\",\"done\":true}. " + NATURAL_LANGUAGE + BobbyLore.promptSection() + TOOL_DOCS
             + "Set done=true when the request is complete (usually right after one tool). After a TOOL_RESULT you may use another tool (done=false) or answer DONE. "
             + "When a PLAN is given, carry it out in order, one tool per answer, with exactly its tool and args (change them only if a TOOL_RESULT says Blocked).";
 

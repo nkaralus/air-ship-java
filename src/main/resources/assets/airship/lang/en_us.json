@@ -1,5 +1,9 @@
 {
   "itemGroup.airship": "Airships",
+  "block.airship.holo_dog_bed": "Holo Dog Bed",
+  "item.airship.holo_ball": "Holographic Ball",
+  "entity.airship.bobby_holo": "Bobby",
+  "entity.airship.holo_ball": "Holographic Ball",
   "block.airship.helm": "Airship Helm",
   "item.airship.assembler_wrench": "Assembler Wrench",
   "item.airship.fighter_kit": "Fighter Ship Kit",

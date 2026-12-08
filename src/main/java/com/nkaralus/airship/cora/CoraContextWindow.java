@@ -191,6 +191,10 @@ public final class CoraContextWindow {
         view.put("active_tasks", active_tasks);
         view.put("recent_actions", recent_actions);
         view.put("rolling_turns", rolling_turns);
+        String bobby = BobbyLore.shortMemory();
+        if (!bobby.isEmpty()) {
+            view.put("bobby_memory", bobby);
+        }
         return view;
     }
 

@@ -30,6 +30,8 @@ public final class ModCreativeTabs {
                         output.accept(ModItems.FRIGATE_KIT.get());
                         output.accept(com.nkaralus.airship.cora.CoraRegistry.CORA_DRONE.get());
                         output.accept(com.nkaralus.airship.cora.CoraRegistry.HOLO_EMITTER_ITEM.get());
+                        output.accept(com.nkaralus.airship.cora.CoraRegistry.HOLO_DOG_BED_ITEM.get());
+                        output.accept(com.nkaralus.airship.cora.CoraRegistry.HOLO_BALL.get());
                     })
                     .build());
 

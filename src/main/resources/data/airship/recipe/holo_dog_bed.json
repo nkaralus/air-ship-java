@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "WWW",
+    "GAG",
+    "III"
+  ],
+  "key": {
+    "W": {"item": "minecraft:white_wool"},
+    "G": {"item": "minecraft:glass_pane"},
+    "A": {"item": "minecraft:amethyst_shard"},
+    "I": {"item": "minecraft:iron_ingot"}
+  },
+  "result": {
+    "id": "airship:holo_dog_bed",
+    "count": 1
+  }
+}

@@ -19,11 +19,14 @@ public final class ClientSetup {
         event.registerEntityRenderer(ModEntities.CANNONBALL.get(), NoopRenderer::new);
         event.registerEntityRenderer(com.nkaralus.airship.cora.CoraRegistry.CORA_BOT.get(), CoraBotRenderer::new);
         event.registerEntityRenderer(com.nkaralus.airship.cora.CoraRegistry.CORA_HOLOGRAM.get(), CoraHologramRenderer::new);
+        event.registerEntityRenderer(com.nkaralus.airship.cora.CoraRegistry.BOBBY.get(), BobbyHoloRenderer::new);
+        event.registerEntityRenderer(com.nkaralus.airship.cora.CoraRegistry.HOLO_BALL_ENTITY.get(), ctx -> new net.minecraft.client.renderer.entity.ThrownItemRenderer<>(ctx, 1.0f, true));
     }
 
     @SubscribeEvent
     public static void registerLayers(EntityRenderersEvent.RegisterLayerDefinitions event) {
         event.registerLayerDefinition(CoraBotModel.LAYER, CoraBotModel::createLayer);
+        event.registerLayerDefinition(BobbyHoloModel.LAYER, BobbyHoloModel::createLayer);
     }
 
     @SubscribeEvent

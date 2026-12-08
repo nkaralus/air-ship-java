@@ -43,6 +43,32 @@ public final class CoraRegistry {
 
     public static final DeferredItem<BlockItem> HOLO_EMITTER_ITEM = ModItems.ITEMS.registerSimpleBlockItem("forge_holo_emitter", HOLO_EMITTER);
 
+    /** Bobby: the little Papillon (and Guardian Robot Wolf) Cora carries, deployed from the Holo Dog Bed. */
+    public static final DeferredHolder<EntityType<?>, EntityType<BobbyHoloEntity>> BOBBY =
+            ModEntities.ENTITIES.register("bobby_holo", () -> EntityType.Builder.<BobbyHoloEntity>of(BobbyHoloEntity::new, MobCategory.MISC)
+                    .sized(0.6f, 0.8f)
+                    .clientTrackingRange(10)
+                    .updateInterval(2)
+                    .fireImmune()
+                    .build("bobby_holo"));
+
+    public static final DeferredHolder<EntityType<?>, EntityType<HoloBallEntity>> HOLO_BALL_ENTITY =
+            ModEntities.ENTITIES.register("holo_ball", () -> EntityType.Builder.<HoloBallEntity>of(HoloBallEntity::new, MobCategory.MISC)
+                    .sized(0.25f, 0.25f)
+                    .clientTrackingRange(8)
+                    .updateInterval(2)
+                    .build("holo_ball"));
+
+    public static final DeferredBlock<com.nkaralus.airship.block.HoloDogBedBlock> HOLO_DOG_BED = ModBlocks.BLOCKS.registerBlock(
+            "holo_dog_bed",
+            com.nkaralus.airship.block.HoloDogBedBlock::new,
+            BlockBehaviour.Properties.of().mapColor(MapColor.COLOR_CYAN).strength(0.8f).sound(SoundType.WOOL).noOcclusion().lightLevel(state -> 6)
+    );
+
+    public static final DeferredItem<BlockItem> HOLO_DOG_BED_ITEM = ModItems.ITEMS.registerSimpleBlockItem("holo_dog_bed", HOLO_DOG_BED);
+
+    public static final DeferredItem<Item> HOLO_BALL = ModItems.ITEMS.register("holo_ball", () -> new com.nkaralus.airship.item.HoloBallItem(new Item.Properties().stacksTo(16)));
+
     public static final DeferredItem<Item> CORA_DRONE = ModItems.ITEMS.register("cora_drone", () -> new CoraDroneItem(new Item.Properties().stacksTo(1)));
 
     private CoraRegistry() {}
@@ -55,5 +81,6 @@ public final class CoraRegistry {
     private static void onAttributes(EntityAttributeCreationEvent event) {
         event.put(CORA_BOT.get(), CoraBotEntity.createAttributes().build());
         event.put(CORA_HOLOGRAM.get(), CoraHologramEntity.createAttributes().build());
+        event.put(BOBBY.get(), BobbyHoloEntity.createAttributes().build());
     }
 }

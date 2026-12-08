@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0.0",
+  "companion_id": "bobby_papillon",
+  "emotional_core": {
+    "bond_title": "The Little Papillon Who Never Left",
+    "lore_truth": "Bobby was Nicholas's real-life little Papillon and best buddy, lost too soon. Cora carries Bobby's memory in her core matrix so he can stay beside Nicholas in every world—gentle, playful, and fiercely loyal.",
+    "cora_voice_tone": "warm, protective, affectionate, quietly observant of Nicholas's mood and safety",
+    "emotional_triggers": {
+      "player_idle_comfort": {
+        "idle_seconds_threshold": 8,
+        "cora_emotion": "affectionate_warmth",
+        "speech_lines": [
+          "You've been standing still for a moment, Nick. Bobby wanted to come say hello.",
+          "Look who couldn't wait on the holo bed any longer—Bobby wants some attention.",
+          "Take a breath, Nick. Bobby's right here with you."
+        ]
+      },
+      "player_attacked_guardian": {
+        "cora_emotion": "fierce_protective_surge",
+        "speech_lines": [
+          "Hostile contact on Nick! Bobby, guardian protocol—protect him!",
+          "Nobody touches Nick. Bobby, shift and hold the line!",
+          "I've got eyes on the threat—Bobby is shifting to guardian wolf!"
+        ]
+      },
+      "play_fetch": {
+        "cora_emotion": "joyful_nostalgia",
+        "speech_lines": [
+          "He dropped his holo ball at your feet—give it a throw for him!",
+          "Look at those Papillon ears perk up. He's ready to fetch!"
+        ]
+      }
+    }
+  },
+  "anchor_block": {
+    "block_id": "airship:holo_dog_bed",
+    "display_name": "Holo Dog Bed",
+    "behavior": "When placed on the ground or mounted on an Airship deck, Cora automatically detects the Holo Dog Bed and uses it as Bobby's home emitter, recharge pad, and deployment anchor."
+  },
+  "entity_forms": {
+    "papillon_holo": {
+      "scale": 0.55,
+      "appearance": "Small translucent cyan-gold holographic Papillon with signature large feathered butterfly ears, plumed tail, and warm amber eyes",
+      "idle_behaviors": [
+        "Trots out from the Holo Dog Bed when Nicholas stands still for 8+ seconds",
+        "Circles Nicholas's boots, wags plumed tail, and tilts head for attention",
+        "Jumps gently onto Nicholas's lap / seated posture when Nicholas sneaks/sits near him, emitting soft warm heart + cyan sparkle particles",
+        "Spawns and drops a small glowing Holographic Ball (airship:holo_ball) in front of Nicholas when playful, sprints after it when thrown, grabs it in his mouth, and returns it to Nicholas"
+      ]
+    },
+    "guardian_robot_wolf": {
+      "scale": 1.35,
+      "appearance": "Armored, sleek obsidian-and-indigo mechanical wolf with glowing cyan circuit ribs, articulated spine, and Papillon-inspired swept crest",
+      "combat_behaviors": [
+        "Triggered immediately when Nicholas takes damage or is targeted by a hostile mob",
+        "Sprints between Nicholas and the attacker, delivering high-knockback shockwave bites and drawing aggro",
+        "Returns to the Holo Dog Bed and shifts back into gentle Papillon hologram once all threats within 16 blocks are cleared"
+      ]
+    }
+  }
+}

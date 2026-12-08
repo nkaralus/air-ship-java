@@ -1,0 +1,67 @@
+{
+  "textures": {
+    "cushion": "airship:block/holo_dog_bed",
+    "particle": "airship:block/holo_dog_bed"
+  },
+  "elements": [
+    {
+      "from": [0, 0, 0], "to": [16, 2, 16],
+      "faces": {
+        "north": {"uv": [0, 14, 16, 16], "texture": "#cushion"},
+        "south": {"uv": [0, 14, 16, 16], "texture": "#cushion"},
+        "east": {"uv": [0, 14, 16, 16], "texture": "#cushion"},
+        "west": {"uv": [0, 14, 16, 16], "texture": "#cushion"},
+        "up": {"uv": [0, 0, 16, 16], "texture": "#cushion"},
+        "down": {"uv": [0, 0, 16, 16], "texture": "#cushion"}
+      }
+    },
+    {
+      "from": [0, 2, 0], "to": [16, 5, 2],
+      "faces": {
+        "north": {"uv": [0, 11, 16, 14], "texture": "#cushion"},
+        "south": {"uv": [0, 11, 16, 14], "texture": "#cushion"},
+        "east": {"uv": [0, 11, 2, 14], "texture": "#cushion"},
+        "west": {"uv": [0, 11, 2, 14], "texture": "#cushion"},
+        "up": {"uv": [0, 0, 16, 2], "texture": "#cushion"}
+      }
+    },
+    {
+      "from": [0, 2, 14], "to": [16, 5, 16],
+      "faces": {
+        "north": {"uv": [0, 11, 16, 14], "texture": "#cushion"},
+        "south": {"uv": [0, 11, 16, 14], "texture": "#cushion"},
+        "east": {"uv": [14, 11, 16, 14], "texture": "#cushion"},
+        "west": {"uv": [14, 11, 16, 14], "texture": "#cushion"},
+        "up": {"uv": [0, 14, 16, 16], "texture": "#cushion"}
+      }
+    },
+    {
+      "from": [0, 2, 2], "to": [2, 5, 14],
+      "faces": {
+        "north": {"uv": [0, 11, 2, 14], "texture": "#cushion"},
+        "south": {"uv": [0, 11, 2, 14], "texture": "#cushion"},
+        "west": {"uv": [2, 11, 14, 14], "texture": "#cushion"},
+        "up": {"uv": [0, 2, 2, 14], "texture": "#cushion"}
+      }
+    },
+    {
+      "from": [14, 2, 2], "to": [16, 5, 14],
+      "faces": {
+        "north": {"uv": [14, 11, 16, 14], "texture": "#cushion"},
+        "south": {"uv": [14, 11, 16, 14], "texture": "#cushion"},
+        "east": {"uv": [2, 11, 14, 14], "texture": "#cushion"},
+        "up": {"uv": [14, 2, 16, 14], "texture": "#cushion"}
+      }
+    },
+    {
+      "from": [3, 2, 3], "to": [13, 3.5, 13],
+      "faces": {
+        "north": {"uv": [3, 12, 13, 13.5], "texture": "#cushion"},
+        "south": {"uv": [3, 12, 13, 13.5], "texture": "#cushion"},
+        "east": {"uv": [3, 12, 13, 13.5], "texture": "#cushion"},
+        "west": {"uv": [3, 12, 13, 13.5], "texture": "#cushion"},
+        "up": {"uv": [3, 3, 13, 13], "texture": "#cushion"}
+      }
+    }
+  ]
+}
