@@ -197,6 +197,32 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
+    @GameTest(template = "empty")
+    public static void holoHelmCornerCopyAndBobbyGuardTest(GameTestHelper helper) {
+        var level = helper.getLevel();
+        BlockPos p1 = helper.absolutePos(new BlockPos(2, 2, 2));
+        BlockPos p2 = helper.absolutePos(new BlockPos(3, 2, 2));
+        level.setBlockAndUpdate(p1, Blocks.OAK_PLANKS.defaultBlockState());
+        level.setBlockAndUpdate(p2, Blocks.GOLD_BLOCK.defaultBlockState());
+
+        var bp = com.nkaralus.airship.cora.HoloHelmBlueprintStore.captureConnectedShip(level, p1, "test_skiff");
+        helper.assertTrue(bp.blockCount >= 2, "Expected >= 2 connected ship blocks");
+
+        var area = com.nkaralus.airship.cora.CornerMarkerCapture.capture20Tall(level, p1, p2, "watchtower");
+        helper.assertTrue(area.height == 20 && area.blocks.size() >= 2, "Expected 20-tall area capture");
+
+        var guard = new com.nkaralus.airship.cora.BobbyGuardController();
+        guard.startDefending(p1, 16.0);
+        helper.assertTrue(guard.getForm() == com.nkaralus.airship.cora.BobbyGuardController.Form.GUARDIAN_WOLF,
+                "Expected GUARDIAN_WOLF form");
+        var zombie = net.minecraft.world.entity.EntityType.ZOMBIE.create(level);
+        zombie.setPos(p1.getX() + 3.0, p1.getY(), p1.getZ());
+        level.addFreshEntity(zombie);
+        int eliminated = guard.interceptHostiles(level);
+        helper.assertTrue(eliminated >= 1, "Expected Bobby to intercept zombie");
+        helper.succeed();
+    }
+
     /**
      * One /cora tree on the live server: every subcommand present and usable by every player (a literal a player cannot use makes Brigadier
      * reject the whole line, so note checks the operator level inside instead of with requires()).
