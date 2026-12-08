@@ -125,6 +125,17 @@ public class AirshipEntity extends Entity {
     private float autoForward;
     private float autoTurn;
     private int autoUntilTick = -1;
+    /** Autopilot targets (HELM_SET): fly to this altitude / turn to this heading, then hold. NaN = none. Only followed while a pilot is at the wheel. */
+    private double altitudeTarget = Double.NaN;
+    private int altitudeUntilTick;
+    private float headingTarget = Float.NaN;
+    /** The longest an altitude order may take (a ship pinned against the ground never arrives): one minute. */
+    private static final int ALTITUDE_ORDER_TICKS = 1200;
+
+    /** A hull block knocked out of the ship, kept so it can be restored (see {@link #damageHull} / {@link #repairHull}). */
+    private record DamagedVoxel(int dx, int dy, int dz, CompoundTag stateTag, @Nullable CompoundTag blockEntity) {}
+
+    private final List<DamagedVoxel> damaged = new ArrayList<>();
     private boolean dismountAllowed;
     private final Map<UUID, Vec3> seats = new LinkedHashMap<>();
 
@@ -235,6 +246,7 @@ public class AirshipEntity extends Entity {
         if (tag != lastParsedTag) {
             lastParsedTag = tag;
             grid = buildGrid(parseVoxels(tag));
+            grid.tier = ShipTuning.tierForBlockCount(grid.voxels.size() + damaged.size());   // losing blocks must not turn a Frigate into a quicker Corvette
             setBoundingBox(makeBoundingBox());
         }
         return grid;
@@ -475,6 +487,7 @@ public class AirshipEntity extends Entity {
         if (pilotId != null && pilotId.equals(passenger.getUUID())) {
             pilotId = null;
             verticalInput = 0;
+            clearAutopilot();                                          // its orders were the pilot's
         }
     }
 
@@ -489,6 +502,147 @@ public class AirshipEntity extends Entity {
         this.autoForward = Math.max(-1.0f, Math.min(1.0f, forward));
         this.autoTurn = Math.max(-1.0f, Math.min(1.0f, turn));
         this.autoUntilTick = ticks <= 0 ? -1 : tickCount + ticks;
+    }
+
+    /** Autopilot: fly to this altitude (blocks, world Y) and hold it. Only followed while a pilot is at the wheel; a key order overrides it. */
+    public void orderAltitude(double worldY) {
+        altitudeTarget = worldY;
+        altitudeUntilTick = tickCount + ALTITUDE_ORDER_TICKS;
+    }
+
+    /** Autopilot: turn the short way to this compass heading (0 = north, 90 = east, 180 = south, 270 = west) and stop turning there. */
+    public void orderHeading(float yawDegrees) {
+        headingTarget = Mth.wrapDegrees(yawDegrees);
+    }
+
+    /** Autopilot: turn by this many degrees from the current heading (positive = to starboard / right, negative = to port / left). */
+    public void orderTurnBy(float degrees) {
+        orderHeading(getYRot() + degrees);
+    }
+
+    public boolean hasAutopilotTarget() {
+        return !Double.isNaN(altitudeTarget) || !Float.isNaN(headingTarget);
+    }
+
+    public void clearAutopilot() {
+        altitudeTarget = Double.NaN;
+        headingTarget = Float.NaN;
+        autoUntilTick = -1;
+    }
+
+    public void setCruise(boolean on) {
+        entityData.set(DATA_CRUISE, on);
+    }
+
+    public void setLevelHold(boolean on) {
+        entityData.set(DATA_LEVEL_HOLD, on);
+    }
+
+    // ------------------------------------------------------------------------------------------------ hull damage
+
+    public int getDamagedCount() {
+        return damaged.size();
+    }
+
+    /** Knocks one hull block out of the ship (never the Helm). Returns false when there is no such block. Server side. */
+    public boolean damageHull(int dx, int dy, int dz) {
+        return damageHull(List.of(new int[]{dx, dy, dz})) == 1;
+    }
+
+    /**
+     * Knocks the hull blocks at these hull-local cells out of the ship (the Helm is never damaged), remembering each one for {@link #repairHull}. One
+     * grid update for the whole batch (the grid travels to every client). Returns how many blocks were removed. Server side.
+     */
+    public int damageHull(Collection<int[]> cells) {
+        if (level().isClientSide || cells.isEmpty()) {
+            return 0;
+        }
+        CompoundTag tag = entityData.get(DATA_SHIP_GRID).copy();
+        ListTag palette = tag.getList("Palette", Tag.TAG_COMPOUND);
+        int[] voxels = tag.getIntArray("Voxels");
+        ListTag blockEntities = tag.getList("BlockEntities", Tag.TAG_COMPOUND);
+        Set<Integer> doomed = new java.util.HashSet<>();
+        for (int[] c : cells) {
+            doomed.add(pack(c[0], c[1], c[2]));
+        }
+        List<Integer> kept = new ArrayList<>(voxels.length);
+        int removed = 0;
+        for (int i = 0; i + 3 < voxels.length; i += 4) {
+            int dx = voxels[i];
+            int dy = voxels[i + 1];
+            int dz = voxels[i + 2];
+            CompoundTag stateTag = palette.getCompound(voxels[i + 3]);
+            boolean isHelm = NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), stateTag).is(ModBlocks.HELM.get());
+            if (doomed.contains(pack(dx, dy, dz)) && !isHelm) {
+                CompoundTag be = null;
+                for (int b = 0; b < blockEntities.size(); b++) {
+                    CompoundTag entry = blockEntities.getCompound(b);
+                    if (entry.getInt("X") == dx && entry.getInt("Y") == dy && entry.getInt("Z") == dz) {
+                        be = entry.getCompound("Data").copy();
+                        blockEntities.remove(b);
+                        break;
+                    }
+                }
+                damaged.add(new DamagedVoxel(dx, dy, dz, stateTag.copy(), be));
+                removed++;
+            } else {
+                kept.add(dx);
+                kept.add(dy);
+                kept.add(dz);
+                kept.add(voxels[i + 3]);
+            }
+        }
+        if (removed > 0) {
+            tag.putIntArray("Voxels", kept.stream().mapToInt(Integer::intValue).toArray());
+            tag.put("BlockEntities", blockEntities);
+            entityData.set(DATA_SHIP_GRID, tag);
+        }
+        return removed;
+    }
+
+    /** Puts every damaged hull block back (with its contents). Returns how many were restored. Server side. */
+    public int repairHull() {
+        if (level().isClientSide || damaged.isEmpty()) {
+            return 0;
+        }
+        CompoundTag tag = entityData.get(DATA_SHIP_GRID).copy();
+        ListTag palette = tag.getList("Palette", Tag.TAG_COMPOUND);
+        int[] voxels = tag.getIntArray("Voxels");
+        ListTag blockEntities = tag.getList("BlockEntities", Tag.TAG_COMPOUND);
+        int[] grown = java.util.Arrays.copyOf(voxels, voxels.length + damaged.size() * 4);
+        int at = voxels.length;
+        for (DamagedVoxel d : damaged) {
+            int index = -1;
+            for (int i = 0; i < palette.size(); i++) {
+                if (palette.getCompound(i).equals(d.stateTag())) {
+                    index = i;
+                    break;
+                }
+            }
+            if (index < 0) {
+                palette.add(d.stateTag().copy());
+                index = palette.size() - 1;
+            }
+            grown[at++] = d.dx();
+            grown[at++] = d.dy();
+            grown[at++] = d.dz();
+            grown[at++] = index;
+            if (d.blockEntity() != null) {
+                CompoundTag entry = new CompoundTag();
+                entry.putInt("X", d.dx());
+                entry.putInt("Y", d.dy());
+                entry.putInt("Z", d.dz());
+                entry.put("Data", d.blockEntity().copy());
+                blockEntities.add(entry);
+            }
+        }
+        int restored = damaged.size();
+        damaged.clear();
+        tag.put("Palette", palette);
+        tag.putIntArray("Voxels", grown);
+        tag.put("BlockEntities", blockEntities);
+        entityData.set(DATA_SHIP_GRID, tag);
+        return restored;
     }
 
     public void setPilotInput(float forward, float turn) {
@@ -570,11 +724,23 @@ public class AirshipEntity extends Entity {
             double vz = delta.z * ShipTuning.DRAG;
             double vy = delta.y;
             int climb = 0;
+            double autoClimb = 0.0;
             Player pilot = getPilot();
 
             if (pilot != null) {
                 boolean auto = tickCount < autoUntilTick;
-                float rawTurn = (tickCount - lastTurnTick <= ORDER_FRESH_TICKS) ? turnInput : (auto ? autoTurn : pilot.xxa);
+                boolean keyTurn = tickCount - lastTurnTick <= ORDER_FRESH_TICKS;
+                float rawTurn = keyTurn ? turnInput : (auto ? autoTurn : pilot.xxa);
+                if (!keyTurn && !auto && !Float.isNaN(headingTarget)) {          // heading autopilot: turn the short way, snap onto the heading, stop
+                    float toGo = Mth.wrapDegrees(headingTarget - getYRot());
+                    if (Math.abs(toGo) <= tier.turnDegreesPerTick()) {
+                        setYRot(getYRot() + toGo);
+                        headingTarget = Float.NaN;
+                        rawTurn = 0.0f;
+                    } else {
+                        rawTurn = toGo > 0.0f ? -1.0f : 1.0f;
+                    }
+                }
                 float turn = -rawTurn * tier.turnDegreesPerTick();   // left input (xxa > 0) turns left = yaw decreases
                 setYRot(getYRot() + turn);
 
@@ -597,14 +763,23 @@ public class AirshipEntity extends Entity {
                 if (tickCount - lastVerticalTick <= ORDER_FRESH_TICKS) {
                     climb = verticalInput;
                 }
+                if (climb == 0 && !Double.isNaN(altitudeTarget)) {                 // altitude autopilot: ease toward the height, then level hold takes over
+                    double dy = altitudeTarget - getY();
+                    if (Math.abs(dy) < 0.25 || tickCount > altitudeUntilTick) {
+                        altitudeTarget = Double.NaN;
+                    } else {
+                        autoClimb = Mth.clamp(dy / 2.0, -1.0, 1.0);
+                    }
+                }
             }
             // Level altitude hold: no climb order means the climb rate eases to exactly zero and the ship keeps that height, with or without a pilot.
-            double wanted = climb * tier.climbBlocksPerTick();
-            if (climb == 0 && !isLevelHold()) {
+            boolean steeringVertically = climb != 0 || autoClimb != 0.0;
+            double wanted = (climb != 0 ? climb : autoClimb) * tier.climbBlocksPerTick();
+            if (!steeringVertically && !isLevelHold()) {
                 vy *= ShipTuning.DRAG;                                 // hold OFF: no braking, the ship coasts on its vertical momentum
             } else {
                 vy += (wanted - vy) * ShipTuning.VERTICAL_RESPONSE;
-                if (climb == 0 && Math.abs(vy) < ShipTuning.VERTICAL_SETTLE) {
+                if (!steeringVertically && Math.abs(vy) < ShipTuning.VERTICAL_SETTLE) {
                     vy = 0.0;
                 }
             }
@@ -1251,6 +1426,12 @@ public class AirshipEntity extends Entity {
         }
         entityData.set(DATA_CRUISE, tag.getBoolean("Cruise"));
         entityData.set(DATA_LEVEL_HOLD, !tag.contains("LevelHold") || tag.getBoolean("LevelHold"));
+        damaged.clear();
+        ListTag saved = tag.getList("Damaged", Tag.TAG_COMPOUND);
+        for (int i = 0; i < saved.size(); i++) {
+            CompoundTag d = saved.getCompound(i);
+            damaged.add(new DamagedVoxel(d.getInt("X"), d.getInt("Y"), d.getInt("Z"), d.getCompound("State"), d.contains("Be") ? d.getCompound("Be") : null));
+        }
     }
 
     @Override
@@ -1258,5 +1439,18 @@ public class AirshipEntity extends Entity {
         tag.put("ShipGrid", entityData.get(DATA_SHIP_GRID));
         tag.putBoolean("Cruise", isCruising());
         tag.putBoolean("LevelHold", isLevelHold());
+        ListTag savedDamage = new ListTag();
+        for (DamagedVoxel d : damaged) {
+            CompoundTag entry = new CompoundTag();
+            entry.putInt("X", d.dx());
+            entry.putInt("Y", d.dy());
+            entry.putInt("Z", d.dz());
+            entry.put("State", d.stateTag());
+            if (d.blockEntity() != null) {
+                entry.put("Be", d.blockEntity());
+            }
+            savedDamage.add(entry);
+        }
+        tag.put("Damaged", savedDamage);
     }
 }

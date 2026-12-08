@@ -101,6 +101,18 @@ public final class CoraMuleBridge {
             .thenApply(resp -> new BrainResponse(resp.statusCode(), resp.body()));
 
     private static volatile Brain brain = HTTP_BRAIN;
+
+    /** Gemma 4 on :8081, Cora's planner. Its own client with a one second connect timeout: an unloaded model must fail fast, not stall the player. */
+    public static final String GEMMA_URL = System.getProperty("forge.cora.gemma.url", "http://127.0.0.1:8081/v1/chat/completions");
+    private static final HttpClient GEMMA_HTTP = HttpClient.newBuilder().executor(VT_EXEC).connectTimeout(Duration.ofSeconds(1)).build();
+    private static final Brain HTTP_GEMMA = requestJson -> GEMMA_HTTP.sendAsync(HttpRequest.newBuilder()
+                    .uri(URI.create(GEMMA_URL))
+                    .timeout(Duration.ofSeconds(60))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(requestJson, StandardCharsets.UTF_8))
+                    .build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            .thenApply(resp -> new BrainResponse(resp.statusCode(), resp.body()));
+    private static volatile Brain gemma = HTTP_GEMMA;
     @Nullable
     private static CoraContextWindow context;
     @Nullable
@@ -235,6 +247,10 @@ public final class CoraMuleBridge {
 
     static Brain brainTransport() {
         return brain;
+    }
+
+    static Brain gemmaTransport() {
+        return gemma;
     }
 
     /** The chat line for a brain that did not answer. */
@@ -458,6 +474,12 @@ public final class CoraMuleBridge {
     }
 
     // ------------------------------------------------------------------------------------------------ test hooks
+
+    /** Swaps the Gemma (:8081) transport (null restores HTTP) and forgets any "Gemma is down" memory. */
+    public static void setGemmaForTest(@Nullable Brain fake) {
+        gemma = fake == null ? HTTP_GEMMA : fake;
+        CoraAgentLoop.resetGemmaForTest();
+    }
 
     /** Swaps the brain transport (null restores HTTP to :8082). */
     public static void setBrainForTest(@Nullable Brain fake) {

@@ -113,6 +113,12 @@ public class CoraBotEntity extends Mob {
         return goal != null;
     }
 
+    /** Drops an errand: she goes back to circling her owner (FOLLOW_PLAYER). */
+    public void clearGoal() {
+        goal = null;
+        goalHoldTicks = 0;
+    }
+
     public CoraStateMachine getState() {
         return state;
     }

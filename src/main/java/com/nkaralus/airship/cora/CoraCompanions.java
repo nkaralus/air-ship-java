@@ -2,6 +2,7 @@ package com.nkaralus.airship.cora;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -50,9 +51,15 @@ public final class CoraCompanions {
     /** The nearest Forge Holo Emitter within {@link #DOCK_RADIUS} blocks of a position, or null. */
     @Nullable
     public static BlockPos nearestEmitter(Level level, BlockPos center) {
+        return nearestEmitter(level, center, DOCK_RADIUS);
+    }
+
+    /** The nearest Forge Holo Emitter within {@code radius} blocks (keep it modest: every block in the cube is looked at), or null. */
+    @Nullable
+    public static BlockPos nearestEmitter(Level level, BlockPos center, int radius) {
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
-        for (BlockPos pos : BlockPos.betweenClosed(center.offset(-DOCK_RADIUS, -DOCK_RADIUS, -DOCK_RADIUS), center.offset(DOCK_RADIUS, DOCK_RADIUS, DOCK_RADIUS))) {
+        for (BlockPos pos : BlockPos.betweenClosed(center.offset(-radius, -radius, -radius), center.offset(radius, radius, radius))) {
             if (level.getBlockState(pos).is(CoraRegistry.HOLO_EMITTER.get())) {
                 double d = pos.distSqr(center);
                 if (d < bestDist) {
@@ -105,6 +112,7 @@ public final class CoraCompanions {
             return new Result(false, "The emitter would not take me.");
         }
         holo.bind(emitter, player.getUUID());
+        holo.setItemSlot(EquipmentSlot.MAINHAND, drone.getMainHandItem().copy());     // what she holds goes with her into the projection
         holo.getState().setMood(drone.getState().getMood() == CoraStateMachine.Mood.IDLE_SMILE ? CoraStateMachine.Mood.FOCUSED_SCAN : drone.getState().getMood(), 100);
         level.addFreshEntity(holo);
         drone.discard();
@@ -145,6 +153,7 @@ public final class CoraCompanions {
             return null;
         }
         drone.moveTo(at.x, at.y, at.z, holo.getYRot(), 0.0f);
+        drone.setItemSlot(EquipmentSlot.MAINHAND, holo.getMainHandItem().copy());     // ...and back out again: the item is never lost to a form change
         drone.getState().onEvent("cora_follow");
         if (holo.getOwnerId() != null) {
             Player owner = level.getPlayerByUUID(holo.getOwnerId());

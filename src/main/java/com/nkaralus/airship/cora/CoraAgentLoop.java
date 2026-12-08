@@ -18,6 +18,7 @@ import net.minecraft.server.level.ServerPlayer;
 
 import javax.annotation.Nullable;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -29,33 +30,46 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Cora's autonomous tool loop, and what {@code /cora <anything>} runs:
+ * Cora's two-tier brain and autonomous tool loop, and what {@code /cora <anything>} runs.
  * <pre>
- *   world view (CoraPerceptionScanner) + the player's line
- *     -> :8082 under a JSON schema {tool, args, reply, done, mood, thought}   (the grammar makes invalid JSON impossible)
- *     -> CoraWorldExecutor on the server thread, logged in chat as "[Cora Action] TOOL: result"
- *     -> the reply is spoken through :8085/speak
- *     -> repeat with the tool result until done / DONE / NONE / six steps
+ *   simple request                      -> Qwen :8082 (fast live driver)
+ *   complex / spatial / multi-step ask  -> Gemma :8081 plans (folded system prompt, JSON schema) -> the plan goes to Qwen :8082, which drives it
+ *   Qwen frame {tool, args, reply, done} -> CoraWorldExecutor on the server thread -> "[Cora Action] TOOL: result" in chat
+ *     -> the tool result goes back to Qwen for the next step (up to six) -> the final reply is spoken through :8085/speak
  * </pre>
- * If the brain is offline or answers something unusable, a keyword intent parser ({@link #fallbackFrame}) still turns commands like "place oak planks"
- * or "turn left" into the same tool frames, so the world actions never depend on the model being up. Malformed model output is cleaned up, never thrown.
+ * Nothing stalls: with :8081 unloaded (the usual state while Minecraft runs, to save VRAM) Cora thinks with Qwen alone in the very same loop; with :8082
+ * down she executes Gemma's plan directly, and an obvious command still works from the keyword parser ({@link #fallbackFrame}). Malformed model output
+ * is cleaned up, never thrown; what the player literally typed beats a careless model ({@link #reconcile}).
  */
 public final class CoraAgentLoop {
     public static final String VOICE_SPEAK_URL = "http://127.0.0.1:" + CoraServiceConfig.VOICE_PORT + "/speak";
     public static final int MAX_AGENT_STEPS = 6;
+    /** The tools the models are offered (the schema's enum). */
+    public static final List<String> CANONICAL_TOOLS = List.of(
+            "PLACE_BLOCK", "BREAK_BLOCK", "FILL_OR_BUILD", "USE_BLOCK_OR_ITEM", "OPEN_AND_TRANSFER",
+            "MOVE_TO", "FOLLOW_PLAYER", "SWITCH_FORM",
+            "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
+            "INTERACT_ENTITY", "RAG_AND_TASKS", "DONE", "NONE");
+    /** Every tool name that is accepted: the canonical ones plus the older names (kept so saved frames and older prompts keep working). */
     public static final Set<String> ALLOWED_TOOLS = Set.of(
-            "PLACE_BLOCK", "BREAK_BLOCK", "MOVE_TO", "SWITCH_FORM",
-            "HELM_SET", "HELM_COMMAND", "FIRE_BROADSIDE",
-            "REPAIR_SHIP_HULL", "USE_OR_OPEN_TARGET",
-            "TASK_MANAGE", "SAVE_OR_SEARCH_RAG", "DONE", "NONE"
+            "PLACE_BLOCK", "BREAK_BLOCK", "FILL_OR_BUILD", "USE_BLOCK_OR_ITEM", "OPEN_AND_TRANSFER",
+            "MOVE_TO", "FOLLOW_PLAYER", "SWITCH_FORM",
+            "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
+            "INTERACT_ENTITY", "RAG_AND_TASKS", "DONE", "NONE",
+            "HELM_COMMAND", "USE_OR_OPEN_TARGET", "TASK_MANAGE", "SAVE_OR_SEARCH_RAG"
     );
+    public static final String GEMMA_HOST = "127.0.0.1:8081";
+    /** After Gemma fails to answer, ask it again only after this long (an unloaded model is not loaded a moment later). */
+    private static final long GEMMA_BACKOFF_MS = 30_000L;
     private static final Gson GSON = new Gson();
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .executor(Executors.newVirtualThreadPerTaskExecutor())
@@ -65,6 +79,7 @@ public final class CoraAgentLoop {
     private static final Set<UUID> BUSY = ConcurrentHashMap.newKeySet();
     @Nullable
     private static volatile BiConsumer<String, String> speakerForTest;
+    private static volatile long gemmaDownUntilMs;
 
     private CoraAgentLoop() {}
 
@@ -78,37 +93,7 @@ public final class CoraAgentLoop {
         public boolean done = true;
     }
 
-    // ------------------------------------------------------------------------------------------------ the JSON contract
-
-    /** The schema :8082 is held to (llama.cpp turns it into a grammar, so every answer is a valid frame): {tool, args, reply, done} plus mood and thought. */
-    public static JsonObject frameSchema() {
-        JsonObject props = new JsonObject();
-        props.add("thought", type("string"));
-        JsonObject mood = type("string");
-        JsonArray moods = new JsonArray();
-        for (CoraStateMachine.Mood m : CoraStateMachine.Mood.values()) {
-            moods.add(m.name());
-        }
-        mood.add("enum", moods);
-        props.add("mood", mood);
-        JsonObject tool = type("string");
-        JsonArray tools = new JsonArray();
-        new TreeSet<>(ALLOWED_TOOLS).forEach(tools::add);
-        tool.add("enum", tools);
-        props.add("tool", tool);
-        props.add("args", type("object"));
-        props.add("reply", type("string"));
-        props.add("done", type("boolean"));
-        JsonObject schema = type("object");
-        schema.add("properties", props);
-        JsonArray required = new JsonArray();
-        for (String r : new String[]{"tool", "args", "reply", "done"}) {
-            required.add(r);
-        }
-        schema.add("required", required);
-        schema.addProperty("additionalProperties", false);
-        return schema;
-    }
+    // ------------------------------------------------------------------------------------------------ the JSON contracts
 
     private static JsonObject type(String t) {
         JsonObject o = new JsonObject();
@@ -116,42 +101,157 @@ public final class CoraAgentLoop {
         return o;
     }
 
+    private static JsonObject toolEnum() {
+        JsonObject tool = type("string");
+        JsonArray tools = new JsonArray();
+        new TreeSet<>(CANONICAL_TOOLS).forEach(tools::add);
+        tool.add("enum", tools);
+        return tool;
+    }
+
+    private static JsonObject moodEnum() {
+        JsonObject mood = type("string");
+        JsonArray moods = new JsonArray();
+        for (CoraStateMachine.Mood m : CoraStateMachine.Mood.values()) {
+            moods.add(m.name());
+        }
+        mood.add("enum", moods);
+        return mood;
+    }
+
+    private static JsonArray required(String... keys) {
+        JsonArray a = new JsonArray();
+        for (String k : keys) {
+            a.add(k);
+        }
+        return a;
+    }
+
+    /** The schema Qwen :8082 is held to (llama.cpp turns it into a grammar, so every answer is a valid frame): {tool, args, reply, done} plus mood and thought. */
+    public static JsonObject frameSchema() {
+        JsonObject props = new JsonObject();
+        props.add("thought", type("string"));
+        props.add("mood", moodEnum());
+        props.add("tool", toolEnum());
+        props.add("args", type("object"));
+        props.add("reply", type("string"));
+        props.add("done", type("boolean"));
+        JsonObject schema = type("object");
+        schema.add("properties", props);
+        schema.add("required", required("tool", "args", "reply", "done"));
+        schema.addProperty("additionalProperties", false);
+        return schema;
+    }
+
+    /** The schema Gemma :8081 is held to: an ordered plan of at most {@link #MAX_AGENT_STEPS} tool steps, and what to say. */
+    public static JsonObject planSchema() {
+        JsonObject step = type("object");
+        JsonObject stepProps = new JsonObject();
+        stepProps.add("tool", toolEnum());
+        stepProps.add("args", type("object"));
+        stepProps.add("why", type("string"));
+        step.add("properties", stepProps);
+        step.add("required", required("tool", "args"));
+        JsonObject plan = type("array");
+        plan.add("items", step);
+        plan.addProperty("maxItems", MAX_AGENT_STEPS);
+        JsonObject props = new JsonObject();
+        props.add("thought", type("string"));
+        props.add("mood", moodEnum());
+        props.add("plan", plan);
+        props.add("reply", type("string"));
+        JsonObject schema = type("object");
+        schema.add("properties", props);
+        schema.add("required", required("plan", "reply"));
+        schema.addProperty("additionalProperties", false);
+        return schema;
+    }
+
+    private static final String TOOL_DOCS = "Tools: "
+            + "PLACE_BLOCK {\"block_id\":\"minecraft:oak_planks\"} builds against the face the player looks at (or x,y,z / dx,dy,dz); "
+            + "BREAK_BLOCK {} breaks the block the player looks at (or x,y,z / dx,dy,dz); "
+            + "FILL_OR_BUILD {\"block_id\":\"minecraft:glass\",\"shape\":\"line|tower|wall|floor|box\",\"length\":4,\"width\":4,\"height\":3,\"direction\":\"north|south|east|west|up|down\",\"hollow\":false} at most 64 blocks per request; "
+            + "USE_BLOCK_OR_ITEM {\"target\":\"block|item|helm|emitter\"} right-clicks the block looked at, the held item, takes the helm, or docks at the holo emitter; "
+            + "OPEN_AND_TRANSFER {\"action\":\"inspect|take|deposit|equip|unequip\",\"item\":\"cobblestone\",\"count\":8,\"to\":\"player|cora\"} works with the nearest chest or barrel; "
+            + "MOVE_TO {\"x\":0,\"y\":0,\"z\":0} or {\"target\":\"player|crosshair|emitter\"} flies you there; FOLLOW_PLAYER {} comes back to the player; "
+            + "SWITCH_FORM {\"form\":\"HOLOGRAM|DRONE\"}; "
+            + "HELM_SET (player at the helm; give ONLY the keys the request needs, never all of them) with keys: altitude (a number: fly to that height), "
+            + "heading (north, east, south, west or degrees), turn_degrees (a number, positive = right), cruise (true or false, only if asked), "
+            + "level_hold (true or false, only if asked), dock (true, only if asked to dock), order (turn left, turn right, forward, reverse or stop); "
+            + "FIRE_BROADSIDE {\"side\":\"port|starboard|all\"}; REPAIR_SHIP_HULL {} restores every damaged hull block; "
+            + "INTERACT_ENTITY {\"action\":\"interact|mount|dismount|info\",\"type\":\"villager\"}; "
+            + "RAG_AND_TASKS {\"op\":\"SEARCH|SAVE|TASK_ADD|TASK_DONE|TASK_LIST\",\"text\":\"...\"}; "
+            + "NONE {} for plain conversation; DONE {} when finished. ";
+
     static final String SYSTEM_PROMPT = "You are Cora, the companion AI of an airship mod. Answer with ONE JSON object and nothing else: "
             + "{\"thought\":\"short\",\"mood\":\"IDLE_SMILE|CURIOUS|FOCUSED_SCAN|BUILDING_HYPED|PROUD|ALERT_WARNING\",\"tool\":\"TOOL\",\"args\":{},"
-            + "\"reply\":\"one short sentence to say aloud\",\"done\":true}. Tools: "
-            + "PLACE_BLOCK {\"block_id\":\"minecraft:oak_planks\"} builds against the face the player looks at; "
-            + "BREAK_BLOCK {} breaks the block the player looks at; "
-            + "MOVE_TO {\"x\":0,\"y\":0,\"z\":0} or {\"target\":\"player\"} flies you there; "
-            + "SWITCH_FORM {\"form\":\"HOLOGRAM\" or \"DRONE\"}; "
-            + "HELM_SET {\"order\":\"cruise|dock|level|turn left|turn right|forward|reverse|stop\"} (the player must be at the helm); "
-            + "FIRE_BROADSIDE {\"side\":\"port|starboard|all\"}; REPAIR_SHIP_HULL {}; USE_OR_OPEN_TARGET {}; "
-            + "TASK_MANAGE {\"op\":\"ADD|DONE|LIST\",\"goal\":\"text or task id\"}; SAVE_OR_SEARCH_RAG {\"text\":\"idea\"}; "
-            + "NONE {} for plain conversation; DONE {} when finished. "
-            + "Set done=true when the request is complete (usually right after one tool). After a TOOL_RESULT you may use another tool (done=false) or answer DONE.";
+            + "\"reply\":\"one short sentence to say aloud\",\"done\":true}. " + TOOL_DOCS
+            + "Set done=true when the request is complete (usually right after one tool). After a TOOL_RESULT you may use another tool (done=false) or answer DONE. "
+            + "When a PLAN is given, carry it out in order, one tool per answer, with exactly its tool and args (change them only if a TOOL_RESULT says Blocked).";
 
-    /** One brain request: the rules, the world view and the player's line, the steps so far, and the schema that forces a valid frame. */
-    public static String buildRequest(String worldView, String userText, JsonArray history) {
+    static final String PLAN_PROMPT = "You are Cora's planner, the thinking half of an airship mod's companion AI. Look at WORLD_VIEW (where the player is, what they look at, the ship, "
+            + "your tasks and recent actions) and the REQUEST, then answer with ONE JSON object and nothing else: "
+            + "{\"thought\":\"how you reasoned\",\"mood\":\"CURIOUS\",\"plan\":[{\"tool\":\"TOOL\",\"args\":{},\"why\":\"short\"}],\"reply\":\"one short sentence to say aloud\"}. "
+            + "Give the SHORTEST ordered plan of at most " + MAX_AGENT_STEPS + " steps that fulfils the request; an empty plan with a helpful reply when it only needs talking or looking. "
+            + "A fast executor will carry out each step exactly as written, so be concrete: real block ids, real numbers, in the right order. " + TOOL_DOCS;
+
+    /** One Qwen request: the rules, the world view and the player's line (with Gemma's plan when there is one), the steps so far, and the schema that forces a valid frame. */
+    public static String buildRequest(String worldView, String userText, JsonArray history, @Nullable JsonArray plan) {
         JsonObject body = new JsonObject();
         body.addProperty("model", CoraServiceConfig.BRAIN_MODEL_NAME);
         body.addProperty("temperature", 0.2);
         body.addProperty("max_tokens", 400);
-        JsonObject schemaWrap = new JsonObject();
-        schemaWrap.addProperty("name", "cora_tool_frame");
-        schemaWrap.addProperty("strict", true);
-        schemaWrap.add("schema", frameSchema());
-        JsonObject format = new JsonObject();
-        format.addProperty("type", "json_schema");
-        format.add("json_schema", schemaWrap);
-        body.add("response_format", format);
+        body.add("response_format", schemaFormat("cora_tool_frame", frameSchema()));
         JsonObject kwargs = new JsonObject();
         kwargs.addProperty("enable_thinking", false);              // Qwen3: answer, do not deliberate
         body.add("chat_template_kwargs", kwargs);
         JsonArray messages = new JsonArray();
         messages.add(message("system", SYSTEM_PROMPT));
-        messages.add(message("user", "WORLD_VIEW: " + worldView + "\nREQUEST: " + userText));
+        String user = "WORLD_VIEW: " + worldView + "\nREQUEST: " + userText;
+        if (plan != null && plan.size() > 0) {
+            user += "\nPLAN (from the planner, " + plan.size() + " steps, carry it out in order, one tool per answer): " + plan;
+        }
+        messages.add(message("user", user));
         messages.addAll(history);
         body.add("messages", messages);
         return body.toString();
+    }
+
+    public static String buildRequest(String worldView, String userText, JsonArray history) {
+        return buildRequest(worldView, userText, history, null);
+    }
+
+    /**
+     * One Gemma request. Gemma's chat template has no system role, so with {@code foldSystem} the rules are folded into the one user message
+     * (the default for :8081); the answer is held to {@link #planSchema()}.
+     */
+    public static String buildPlanRequest(String worldView, String userText, boolean foldSystem) {
+        JsonObject body = new JsonObject();
+        body.addProperty("model", "gemma-4-e4b-it");
+        body.addProperty("temperature", 0.3);
+        body.addProperty("max_tokens", 900);
+        body.add("response_format", schemaFormat("cora_plan", planSchema()));
+        String task = "WORLD_VIEW: " + worldView + "\nREQUEST: " + userText;
+        JsonArray messages = new JsonArray();
+        if (foldSystem) {
+            messages.add(message("user", PLAN_PROMPT + "\n\n" + task));
+        } else {
+            messages.add(message("system", PLAN_PROMPT));
+            messages.add(message("user", task));
+        }
+        body.add("messages", messages);
+        return body.toString();
+    }
+
+    private static JsonObject schemaFormat(String name, JsonObject schema) {
+        JsonObject wrap = new JsonObject();
+        wrap.addProperty("name", name);
+        wrap.addProperty("strict", true);
+        wrap.add("schema", schema);
+        JsonObject format = new JsonObject();
+        format.addProperty("type", "json_schema");
+        format.add("json_schema", wrap);
+        return format;
     }
 
     private static JsonObject message(String role, String content) {
@@ -183,7 +283,7 @@ public final class CoraAgentLoop {
 
     static ToolFrame fromJson(JsonObject o) {
         ToolFrame f = new ToolFrame();
-        f.thought = asText(o.get("thought"));
+        f.thought = asText(o.has("thought") ? o.get("thought") : o.get("why"));
         f.mood = CoraActionRouter.normalizeMood(asText(o.get("mood"))).name();
         f.reply = asText(o.get("reply"));
         String tool = normalizeTool(asText(o.get("tool")));
@@ -193,7 +293,7 @@ public final class CoraAgentLoop {
         f.tool = ALLOWED_TOOLS.contains(tool) || CoraActionRouter.ALLOWED_OPS.contains(tool) ? tool : "NONE";
         JsonElement args = o.get("args");
         if (args != null && args.isJsonObject()) {
-            f.args = args.getAsJsonObject();
+            f.args = trimKeys(args.getAsJsonObject());
         } else {
             JsonElement loose = args != null && !args.isJsonNull() ? args : o.get("payload");
             if (loose != null && loose.isJsonObject()) {
@@ -204,6 +304,13 @@ public final class CoraAgentLoop {
         }
         f.done = !o.has("done") || !o.get("done").isJsonPrimitive() || o.get("done").getAsBoolean();
         return f;
+    }
+
+    /** A copy of the object whose keys have no stray spaces or case (small models write {" altitude": 100}). */
+    static JsonObject trimKeys(JsonObject in) {
+        JsonObject out = new JsonObject();
+        in.entrySet().forEach(e -> out.add(e.getKey().trim(), e.getValue()));
+        return out;
     }
 
     /** Strict parse for scripted steps: any model text, but the tool must be one of {@link #ALLOWED_TOOLS}. */
@@ -220,11 +327,84 @@ public final class CoraAgentLoop {
         return o != null && ALLOWED_TOOLS.contains(normalizeTool(asText(o.get("tool"))));
     }
 
+    /** What Gemma planned: the ordered steps (unknown tools dropped, at most {@link #MAX_AGENT_STEPS}) and what to say. */
+    public static final class Plan {
+        public final List<ToolFrame> steps = new ArrayList<>();
+        public String reply = "";
+        public String thought = "";
+        public String mood = "CURIOUS";
+
+        /** The plan as it is handed to Qwen: [{tool, args, why}, ...]. */
+        public JsonArray toJson() {
+            JsonArray a = new JsonArray();
+            for (ToolFrame f : steps) {
+                JsonObject s = new JsonObject();
+                s.addProperty("tool", f.tool);
+                s.add("args", f.args);
+                s.addProperty("why", f.thought);
+                a.add(s);
+            }
+            return a;
+        }
+    }
+
+    /** A plan from Gemma's text, or null when it holds no JSON object. Never throws. */
+    @Nullable
+    public static Plan parsePlan(String content) {
+        JsonObject o = CoraMuleBridge.firstJsonObject(CoraMuleBridge.cleanModelText(content));
+        if (o == null) {
+            return null;
+        }
+        Plan plan = new Plan();
+        plan.reply = asText(o.get("reply"));
+        plan.thought = asText(o.get("thought"));
+        plan.mood = CoraActionRouter.normalizeMood(asText(o.get("mood"))).name();
+        JsonElement steps = o.has("plan") ? o.get("plan") : o.get("steps");
+        if (steps != null && steps.isJsonArray()) {
+            for (JsonElement e : steps.getAsJsonArray()) {
+                if (e.isJsonObject() && plan.steps.size() < MAX_AGENT_STEPS) {
+                    ToolFrame f = fromJson(e.getAsJsonObject());
+                    if (!f.tool.equals("NONE") && !f.tool.equals("DONE")) {
+                        f.done = false;
+                        plan.steps.add(f);
+                    }
+                }
+            }
+        }
+        return plan;
+    }
+
+    // ------------------------------------------------------------------------------------------------ routing: who thinks
+
+    private static final Pattern MULTI_STEP = Pattern.compile("\\b(and then|then|after that|afterwards|first|next|finally|once you|before you|and also)\\b");
+    private static final Pattern SPATIAL = Pattern.compile("\\b(around|behind|in front|next to|nearest|closest|nearby|above|below|across|over there|look|see|scan|survey|where|what's|what is|which|find|inspect)\\b");
+    private static final Pattern BIG_BUILD = Pattern.compile("\\b(build|construct|make|create)\\b.*\\b(house|hut|shelter|tower|bridge|platform|wall|stairs|room|fort|dock|pier|base|structure)\\b");
+
+    /** Complex, multi-step or spatial / perception requests go to Gemma for a plan; short direct commands go straight to Qwen. */
+    public static boolean needsPlanning(String userText) {
+        String m = userText.toLowerCase(Locale.ROOT).trim();
+        if (m.isEmpty()) {
+            return false;
+        }
+        int words = m.split("\\s+").length;
+        return words >= 14 || MULTI_STEP.matcher(m).find() || SPATIAL.matcher(m).find() || BIG_BUILD.matcher(m).find();
+    }
+
+    private static boolean gemmaWanted() {
+        return !"off".equalsIgnoreCase(System.getProperty("forge.cora.gemma", "on")) && System.currentTimeMillis() >= gemmaDownUntilMs;
+    }
+
+    /** For tests: forget that Gemma was down. */
+    public static void resetGemmaForTest() {
+        gemmaDownUntilMs = 0L;
+    }
+
     // ------------------------------------------------------------------------------------------------ fallback intent parser
 
     private static final Pattern COORDS = Pattern.compile("(-?\\d+(?:\\.\\d+)?)[ ,]+(-?\\d+(?:\\.\\d+)?)[ ,]+(-?\\d+(?:\\.\\d+)?)");
+    private static final Pattern NUMBER = Pattern.compile("(\\d+)");
     private static final Set<String> FILLER = Set.of("a", "an", "the", "block", "blocks", "please", "some", "here", "there", "in", "front", "of", "me",
-            "it", "down", "up", "that", "this", "cora", "now", "for", "my", "us");
+            "it", "down", "up", "that", "this", "cora", "now", "for", "my", "us", "tower", "wall", "floor", "line");
 
     private static ToolFrame frame(String tool, String reply, String... kv) {
         ToolFrame f = new ToolFrame();
@@ -238,8 +418,8 @@ public final class CoraAgentLoop {
     }
 
     /**
-     * Turns an obvious command into a tool frame without the model: place / break, fire, helm orders, come here / go to x y z, hologram or drone
-     * form, open, repair. Returns null for anything that is not clearly a command (that is conversation, and conversation needs the brain).
+     * Turns an obvious command into a tool frame without the model: place / build, break, fire, helm orders, come here / follow / go to x y z, hologram or
+     * drone form, open, repair. Returns null for anything that is not clearly a command (that is conversation, and conversation needs the brain).
      */
     @Nullable
     public static ToolFrame fallbackFrame(String userText) {
@@ -248,9 +428,34 @@ public final class CoraAgentLoop {
         }
         String m = userText.trim().toLowerCase(Locale.ROOT).replaceAll("[.!?]+$", "").replaceAll("^(hey |ok |okay )?(cora[ ,]+)?(please )?", "");
         String firstWord = m.contains(" ") ? m.substring(0, m.indexOf(' ')) : m;
-        if (Set.of("place", "put", "build").contains(firstWord)) {
+        ToolFrame memory = memoryFrame(userText);
+        if (memory != null) {
+            return memory;
+        }
+        if (Set.of("build", "make", "place", "put").contains(firstWord)) {
+            String shape = m.contains("tower") ? "tower" : m.contains("wall") ? "wall" : m.contains("floor") ? "floor" : null;
             String block = blockFromWords(m.substring(firstWord.length()));
-            return block == null ? null : frame("PLACE_BLOCK", "Placing " + block.replace("minecraft:", "") + ".", "block_id", block);
+            if (block == null) {
+                return null;
+            }
+            if (shape != null) {
+                Matcher n = NUMBER.matcher(m);
+                int first = n.find() ? Integer.parseInt(n.group(1)) : 0;
+                ToolFrame f = frame("FILL_OR_BUILD", "Building a " + shape + ".", "block_id", block, "shape", shape);
+                switch (shape) {
+                    case "tower" -> f.args.addProperty("height", first > 0 ? Math.min(first, 64) : 5);
+                    case "wall" -> {
+                        f.args.addProperty("length", first > 0 ? Math.min(first, 64) : 5);
+                        f.args.addProperty("height", 3);
+                    }
+                    default -> {
+                        f.args.addProperty("length", first > 0 ? Math.min(first, 8) : 4);
+                        f.args.addProperty("width", first > 0 ? Math.min(first, 8) : 4);
+                    }
+                }
+                return f;
+            }
+            return Set.of("place", "put").contains(firstWord) ? frame("PLACE_BLOCK", "Placing " + block.replace("minecraft:", "") + ".", "block_id", block) : null;
         }
         if (Set.of("break", "mine", "destroy", "remove", "dig").contains(firstWord)) {
             return frame("BREAK_BLOCK", "Breaking it.");
@@ -274,15 +479,21 @@ public final class CoraAgentLoop {
             if (c.find()) {
                 return frame("MOVE_TO", "On my way.", "x", c.group(1), "y", c.group(2), "z", c.group(3));
             }
+            if (m.contains("emitter")) {
+                return frame("MOVE_TO", "On my way.", "target", "emitter");
+            }
         }
-        if (m.contains("come here") || m.contains("come to me") || m.equals("follow me") || m.equals("follow")) {
+        if (m.equals("follow me") || m.equals("follow") || m.startsWith("follow me")) {
+            return frame("FOLLOW_PLAYER", "Following you.");
+        }
+        if (m.contains("come here") || m.contains("come to me")) {
             return frame("MOVE_TO", "Coming.", "target", "player");
-        }
-        if (m.startsWith("open ") || m.startsWith("use ") || m.startsWith("flip ") || m.startsWith("press ")) {
-            return frame("USE_OR_OPEN_TARGET", "Trying it.");
         }
         if (m.startsWith("repair")) {
             return frame("REPAIR_SHIP_HULL", "Looking at the hull.");
+        }
+        if (m.startsWith("open ") || m.startsWith("use ") || m.startsWith("flip ") || m.startsWith("press ")) {
+            return frame("USE_BLOCK_OR_ITEM", "Trying it.", "target", "block");
         }
         return null;
     }
@@ -328,13 +539,137 @@ public final class CoraAgentLoop {
         return rl != null && BuiltInRegistries.BLOCK.containsKey(rl) && !"minecraft:air".equals(rl.toString());
     }
 
+    private static final Pattern MOUNT = Pattern.compile("\\b(hop on|get on|climb on|climb onto|ride|mount|saddle up)\\b");
+    private static final Pattern EQUIP = Pattern.compile("^(equip|wear|put on|put the|hold)\\b");
+    private static final Set<String> COMPASS_WORDS = Set.of("north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest");
+    private static final Set<String> ITEM_STOP = Set.of("equip", "wear", "put", "on", "hold", "have", "give", "cora", "to", "with", "your", "yourself", "the", "a", "an", "my", "me", "please");
+
+    /** An unprompted state change is never executed: the helm's cruise, dock and level hold, and its compass heading, need the player's own words. */
+    public static void sanitize(ToolFrame frame, String userText) {
+        frame.args = trimKeys(frame.args);
+        if (frame.tool.equals("HELM_SET") || frame.tool.equals("HELM_COMMAND")) {
+            String m = userText.toLowerCase(Locale.ROOT);
+            if (!m.contains("cruise")) {
+                frame.args.remove("cruise");                       // cruise sends the ship off at full speed, hands free
+            }
+            if (!m.contains("dock") && !m.contains("land")) {
+                frame.args.remove("dock");                         // dock puts the whole hull back into the world where it floats
+            }
+            if (!m.contains("level") && !m.contains("hold")) {
+                frame.args.remove("level_hold");
+            }
+            boolean namesHeading = m.contains("heading") || m.contains("bearing") || m.contains("course") || java.util.Arrays.stream(m.split("[^a-z]+")).anyMatch(COMPASS_WORDS::contains);
+            if (!namesHeading) {
+                frame.args.remove("heading");
+            }
+            if (frame.args.has("turn_degrees")) {                  // the words beat the sign: "to port" is negative whatever number the model wrote
+                try {
+                    int degrees = (int) Math.round(Math.abs(frame.args.get("turn_degrees").getAsDouble()));
+                    boolean left = m.contains("port") || m.contains("left");
+                    boolean right = m.contains("starboard") || m.contains("right");
+                    frame.args.addProperty("turn_degrees", left && !right ? -degrees : right && !left ? degrees : frame.args.get("turn_degrees").getAsInt());
+                } catch (RuntimeException ignored) {
+                    frame.args.remove("turn_degrees");             // not a number: never guess a turn
+                }
+            }
+        }
+    }
+
+    /** "remember ...", "save ...", "add a task to ...", "finish task T1", "list my tasks": the memory commands (null for anything else). */
+    @Nullable
+    static ToolFrame memoryFrame(String userText) {
+        String m = userText.trim().replaceAll("[.!?]+$", "").replaceAll("(?i)^(hey |ok |okay )?(cora[ ,]+)?(please )?", "");
+        String lower = m.toLowerCase(Locale.ROOT);
+        Matcher remember = Pattern.compile("^(remember|save|note|write down|keep in mind)\\b[ :,]*(that )?(.+)$", Pattern.CASE_INSENSITIVE).matcher(m);
+        if (remember.find() && !remember.group(3).isBlank()) {
+            return frame("RAG_AND_TASKS", "I will remember that.", "op", "SAVE", "text", remember.group(3).strip());
+        }
+        Matcher add = Pattern.compile("^(add|create|set|make)( a| another)? (new )?task( to| for|:)?\\s*(.+)$", Pattern.CASE_INSENSITIVE).matcher(m);
+        if (add.find() && !add.group(5).isBlank()) {
+            return frame("RAG_AND_TASKS", "Task added.", "op", "TASK_ADD", "goal", add.group(5).strip());
+        }
+        Matcher done = Pattern.compile("^(finish|complete|close|mark)( task)? (t\\d+)\\b", Pattern.CASE_INSENSITIVE).matcher(m);
+        if (done.find()) {
+            return frame("RAG_AND_TASKS", "Task done.", "op", "TASK_DONE", "goal", done.group(3).toUpperCase(Locale.ROOT));
+        }
+        if (lower.startsWith("list") && lower.contains("task") || lower.contains("what are my tasks") || lower.contains("what tasks")) {
+            return frame("RAG_AND_TASKS", "Here are your tasks.", "op", "TASK_LIST");
+        }
+        return null;
+    }
+
+    /** The item a player named ("iron helmet" -> minecraft:iron_helmet), or null. */
+    @Nullable
+    static String namedItem(String userText) {
+        List<String> tokens = new ArrayList<>();
+        for (String t : userText.toLowerCase(Locale.ROOT).split("[^a-z0-9_:]+")) {
+            if (!t.isEmpty() && !ITEM_STOP.contains(t)) {
+                tokens.add(t);
+            }
+        }
+        for (int i = 0; i < tokens.size(); i++) {
+            if (i + 1 < tokens.size() && knownItem(tokens.get(i) + "_" + tokens.get(i + 1))) {
+                return "minecraft:" + tokens.get(i) + "_" + tokens.get(i + 1);
+            }
+            if (knownItem(tokens.get(i))) {
+                return tokens.get(i).contains(":") ? tokens.get(i) : "minecraft:" + tokens.get(i);
+            }
+        }
+        return null;
+    }
+
+    private static boolean knownItem(String id) {
+        ResourceLocation rl = ResourceLocation.tryParse(id.contains(":") ? id : "minecraft:" + id);
+        return rl != null && BuiltInRegistries.ITEM.containsKey(rl) && !"minecraft:air".equals(rl.toString());
+    }
+
+    /** A creature named in the line ("that horse" -> horse), or "" (the nearest one is used). */
+    static String namedEntity(String userText) {
+        for (String t : userText.toLowerCase(Locale.ROOT).split("[^a-z0-9_]+")) {
+            if (t.length() > 2 && BuiltInRegistries.ENTITY_TYPE.containsKey(ResourceLocation.withDefaultNamespace(t))) {
+                return t;
+            }
+        }
+        return "";
+    }
+
     /**
      * A small model sometimes ignores half of the request ("go to 100 70 -20" -> {target: player}, "a tower of glass" -> oak planks). What the player
      * literally typed wins: coordinates they gave fill a MOVE_TO that lacks them, and a block they named replaces the model's block.
      */
-    static void reconcile(ToolFrame frame, String userText) {
-        String lower = userText.toLowerCase(Locale.ROOT);
-        if (frame.tool.equals("PLACE_BLOCK")) {
+    public static void reconcile(ToolFrame frame, String userText) {
+        String lower = userText.toLowerCase(Locale.ROOT).trim();
+        boolean looseTool = frame.tool.equals("NONE") || frame.tool.equals("USE_BLOCK_OR_ITEM") || frame.tool.equals("USE_OR_OPEN_TARGET");
+        if (frame.tool.equals("NONE")) {
+            ToolFrame memory = memoryFrame(userText);                // "remember that ..." is a command, whatever the model made of it
+            if (memory != null) {
+                frame.tool = memory.tool;
+                frame.args = memory.args;
+                return;
+            }
+        }
+        if (looseTool && MOUNT.matcher(lower).find() && !lower.contains("ship") && !lower.contains("helm")) {
+            frame.tool = "INTERACT_ENTITY";                          // "hop on that horse": a creature, not a block
+            frame.args = new JsonObject();
+            frame.args.addProperty("action", "mount");
+            String type = namedEntity(lower);
+            if (!type.isEmpty()) {
+                frame.args.addProperty("type", type);
+            }
+            return;
+        }
+        if ((looseTool || frame.tool.equals("OPEN_AND_TRANSFER")) && EQUIP.matcher(lower).find()) {
+            String item = namedItem(lower);
+            if (item != null) {
+                frame.tool = "OPEN_AND_TRANSFER";                    // "equip the iron helmet": an item, not the helm
+                frame.args = new JsonObject();
+                frame.args.addProperty("action", "equip");
+                frame.args.addProperty("item", item);
+                frame.args.addProperty("to", lower.contains("cora") || lower.contains("yourself") ? "cora" : "player");
+                return;
+            }
+        }
+        if (frame.tool.equals("PLACE_BLOCK") || frame.tool.equals("FILL_OR_BUILD")) {
             String named = namedBlock(lower);
             if (named != null) {
                 frame.args.addProperty("block_id", named);
@@ -352,67 +687,171 @@ public final class CoraAgentLoop {
 
     // ------------------------------------------------------------------------------------------------ executing a frame
 
-    public static String executeTool(
+    /** Mule RAG: search and save, off the server thread. */
+    public interface Rag {
+        /** A one-line summary of what Mule RAG knows about the query. */
+        CompletableFuture<String> search(String query);
+
+        CompletableFuture<Boolean> save(String text);
+    }
+
+    private static final Rag HTTP_RAG = new Rag() {
+        @Override
+        public CompletableFuture<String> search(String query) {
+            String base = System.getProperty("forge.cora.rag", "http://127.0.0.1:8765");
+            HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/api/rag/query?q=" + URLEncoder.encode(query, StandardCharsets.UTF_8)))
+                    .timeout(Duration.ofSeconds(5)).GET().build();
+            return HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)).handle((resp, err) -> {
+                if (err != null || resp == null || resp.statusCode() / 100 != 2) {
+                    return "Blocked: Mule RAG is offline at 127.0.0.1:8765";
+                }
+                return summarize(resp.body(), query);
+            });
+        }
+
+        @Override
+        public CompletableFuture<Boolean> save(String text) {
+            return CoraMuleBridge.saveIdea(text);
+        }
+    };
+
+    private static volatile Rag rag = HTTP_RAG;
+
+    /** For tests: replaces Mule RAG (null restores the real one). */
+    public static void setRagForTest(@Nullable Rag fake) {
+        rag = fake == null ? HTTP_RAG : fake;
+    }
+
+    /** "2 docs (a.java, b.java); 1 note (...)" from a /api/rag/query answer. */
+    static String summarize(String body, String query) {
+        try {
+            JsonObject root = JsonParser.parseString(body).getAsJsonObject();
+            JsonArray docs = root.has("docs") && root.get("docs").isJsonArray() ? root.getAsJsonArray("docs") : new JsonArray();
+            JsonArray notes = root.has("notes") && root.get("notes").isJsonArray() ? root.getAsJsonArray("notes") : new JsonArray();
+            StringBuilder sb = new StringBuilder("Mule RAG on \"" + query + "\": " + docs.size() + " docs");
+            for (int i = 0; i < Math.min(3, docs.size()); i++) {
+                JsonElement d = docs.get(i);
+                String name = d.isJsonObject() ? asText(d.getAsJsonObject().has("path") ? d.getAsJsonObject().get("path") : d.getAsJsonObject().get("title")) : asText(d);
+                sb.append(i == 0 ? " (" : ", ").append(name);
+            }
+            sb.append(docs.size() > 0 ? ")" : "").append(", ").append(notes.size()).append(" notes");
+            if (notes.size() > 0 && notes.get(0).isJsonObject()) {
+                String note = asText(notes.get(0).getAsJsonObject().get("body"));
+                sb.append(": ").append(note.length() > 120 ? note.substring(0, 120) + "..." : note);
+            }
+            return sb.toString();
+        } catch (RuntimeException e) {
+            return "Blocked: Mule RAG answered something I could not read";
+        }
+    }
+
+    /** Runs a tool and answers at once (RAG searches and saves finish later: use {@link #executeToolAsync}). */
+    public static String executeTool(ToolFrame frame, ServerLevel level, ServerPlayer player, CoraBotEntity bot, CoraContextWindow ctx) {
+        return executeTool(frame, level, player, bot, ctx, new CoraWorldExecutor.Budget());
+    }
+
+    public static String executeTool(ToolFrame frame, ServerLevel level, ServerPlayer player, CoraBotEntity bot, CoraContextWindow ctx, CoraWorldExecutor.Budget budget) {
+        CompletableFuture<String> f = executeToolAsync(frame, level, player, bot, ctx, budget);
+        String result = f.isDone() ? f.join() : "Queued: Mule RAG answers asynchronously";
+        ctx.recordAction(frame.tool, frame.args.toString(), result);
+        return result;
+    }
+
+    /** Runs a tool on the server thread. Everything finishes at once except Mule RAG calls, whose future completes on a network thread. */
+    public static CompletableFuture<String> executeToolAsync(
             ToolFrame frame,
             ServerLevel level,
             ServerPlayer player,
             CoraBotEntity bot,
-            CoraContextWindow ctx) {
+            CoraContextWindow ctx,
+            CoraWorldExecutor.Budget budget) {
         JsonObject args = frame.args;
-        String result = switch (frame.tool) {
+        try {
+            return switch (frame.tool) {
+                case "RAG_AND_TASKS", "TASK_MANAGE", "SAVE_OR_SEARCH_RAG" -> ragAndTasks(frame, bot, ctx, player);
+                default -> CompletableFuture.completedFuture(executeNow(frame, args, level, player, bot, ctx, budget));
+            };
+        } catch (RuntimeException e) {
+            AirshipMod.LOGGER.warn("Cora tool {} failed", frame.tool, e);
+            return CompletableFuture.completedFuture("Blocked: " + frame.tool + " failed (" + e.getClass().getSimpleName() + ")");
+        }
+    }
+
+    private static String executeNow(ToolFrame frame, JsonObject args, ServerLevel level, @Nullable ServerPlayer player, @Nullable CoraBotEntity bot,
+                                     CoraContextWindow ctx, CoraWorldExecutor.Budget budget) {
+        return switch (frame.tool) {
             case "PLACE_BLOCK" -> {
                 String blockId = CoraWorldExecutor.text(args, "block_id");
                 if (blockId.isEmpty()) {
                     blockId = CoraWorldExecutor.text(args, "block");
                 }
-                BlockPos pos = explicitPos(args);
+                BlockPos pos = CoraWorldExecutor.explicitPos(args, player);
                 if (pos == null && player != null) {
                     pos = CoraWorldExecutor.placeTarget(player, 8.0);
                 }
-                yield pos == null ? "Blocked: no target to build at" : CoraWorldExecutor.placeBlock(level, player, pos, blockId.isEmpty() ? "minecraft:oak_planks" : blockId);
+                yield pos == null ? "Blocked: no target to build at"
+                        : CoraWorldExecutor.placeBlock(level, player, pos, blockId.isEmpty() ? "minecraft:oak_planks" : blockId, budget);
             }
             case "BREAK_BLOCK" -> {
-                BlockPos pos = explicitPos(args);
+                BlockPos pos = CoraWorldExecutor.explicitPos(args, player);
                 if (pos == null && player != null) {
                     pos = CoraWorldExecutor.crosshairTarget(player, 8.0);
                 }
-                yield pos == null ? "Blocked: no target to break" : CoraWorldExecutor.breakBlock(level, player, pos);
+                yield pos == null ? "Blocked: no target to break" : CoraWorldExecutor.breakBlock(level, player, pos, budget);
             }
+            case "FILL_OR_BUILD" -> CoraWorldExecutor.fillOrBuild(level, player, args, budget);
+            case "USE_BLOCK_OR_ITEM", "USE_OR_OPEN_TARGET" -> CoraWorldExecutor.useBlockOrItem(level, player, args);
+            case "OPEN_AND_TRANSFER" -> CoraWorldExecutor.openAndTransfer(level, player, args);
             case "MOVE_TO" -> CoraWorldExecutor.moveTo(level, player, args);
-            case "SWITCH_FORM" -> {
-                String form = CoraWorldExecutor.text(args, "form");
-                yield CoraActionRouter.routeAction("SWITCH_FORM", form, bot, ctx, player);
-            }
+            case "FOLLOW_PLAYER" -> CoraWorldExecutor.followPlayer(level, player);
+            case "SWITCH_FORM" -> CoraActionRouter.routeAction("SWITCH_FORM", CoraWorldExecutor.text(args, "form"), bot, ctx, player);
             case "HELM_SET", "HELM_COMMAND" -> {
-                String order = CoraWorldExecutor.text(args, "order");
-                yield CoraWorldExecutor.helmCommand(CoraWorldExecutor.shipOf(player), player, order.isEmpty() ? args.toString() : order);
+                yield CoraWorldExecutor.helmSet(level, CoraWorldExecutor.shipOf(player), player, args);
             }
             case "FIRE_BROADSIDE" -> CoraWorldExecutor.fireBroadside(CoraWorldExecutor.shipOf(player), player, CoraWorldExecutor.text(args, "side"));
-            case "REPAIR_SHIP_HULL" -> CoraWorldExecutor.repairHull(CoraWorldExecutor.shipOf(player));
-            case "USE_OR_OPEN_TARGET" -> CoraWorldExecutor.useTarget(level, player);
-            case "TASK_MANAGE" -> {
-                String op = CoraWorldExecutor.text(args, "op");
-                String goal = CoraWorldExecutor.text(args, "goal");
-                yield CoraActionRouter.routeAction("TASK_" + (op.isEmpty() ? "LIST" : op.toUpperCase(Locale.ROOT)), goal, bot, ctx, player);
-            }
-            case "SAVE_OR_SEARCH_RAG" -> CoraActionRouter.routeAction("SAVE_IDEA_TO_RAG", CoraWorldExecutor.text(args, "text"), bot, ctx, player);
+            case "REPAIR_SHIP_HULL" -> CoraWorldExecutor.repairHull(CoraWorldExecutor.nearestShip(level, player));
+            case "INTERACT_ENTITY" -> CoraWorldExecutor.interactEntity(level, player, args);
             case "DONE" -> "Loop complete: " + frame.reply;
             case "NONE" -> "No action";
             default -> CoraActionRouter.routeAction(frame.tool, looseText(args), bot, ctx, player);
         };
-        ctx.recordAction(frame.tool, args.toString(), result);
-        return result;
     }
 
-    @Nullable
-    private static BlockPos explicitPos(JsonObject args) {
-        if (!(args.has("x") && args.has("y") && args.has("z"))) {
-            return null;
+    /** RAG_AND_TASKS (and the older TASK_MANAGE / SAVE_OR_SEARCH_RAG): tasks are the context window, search and save are Mule RAG. */
+    private static CompletableFuture<String> ragAndTasks(ToolFrame frame, @Nullable CoraBotEntity bot, CoraContextWindow ctx, @Nullable ServerPlayer player) {
+        JsonObject args = frame.args;
+        String op = CoraWorldExecutor.text(args, "op").trim().toUpperCase(Locale.ROOT);
+        if (op.isEmpty()) {
+            op = CoraWorldExecutor.text(args, "action").trim().toUpperCase(Locale.ROOT);
         }
-        try {
-            return BlockPos.containing(args.get("x").getAsDouble(), args.get("y").getAsDouble(), args.get("z").getAsDouble());
-        } catch (RuntimeException e) {
-            return null;
+        String text = CoraWorldExecutor.text(args, "text");
+        String goal = CoraWorldExecutor.text(args, "goal");
+        String query = CoraWorldExecutor.text(args, "query");
+        if (op.isEmpty()) {
+            op = frame.tool.equals("SAVE_OR_SEARCH_RAG") ? (query.isEmpty() ? "SAVE" : "SEARCH") : frame.tool.equals("TASK_MANAGE") ? "LIST" : "TASK_LIST";
+        }
+        switch (op) {
+            case "SEARCH", "READ", "QUERY", "RECALL" -> {
+                String q = !query.isEmpty() ? query : !text.isEmpty() ? text : goal;
+                return q.isEmpty() ? CompletableFuture.completedFuture("Blocked: nothing to search for") : rag.search(q);
+            }
+            case "SAVE", "WRITE", "REMEMBER" -> {
+                String t = !text.isEmpty() ? text : goal;
+                return t.isEmpty() ? CompletableFuture.completedFuture("Blocked: nothing to save")
+                        : rag.save(t).thenApply(ok -> ok ? "Saved to Mule RAG (Cora's section)" : "Blocked: Mule RAG is offline at 127.0.0.1:8765, nothing was saved");
+            }
+            case "ADD", "TASK_ADD" -> {
+                return CompletableFuture.completedFuture(CoraActionRouter.routeAction("TASK_ADD", !goal.isEmpty() ? goal : text, bot, ctx, player));
+            }
+            case "DONE", "COMPLETE", "TASK_DONE" -> {
+                return CompletableFuture.completedFuture(CoraActionRouter.routeAction("TASK_DONE", !goal.isEmpty() ? goal : text, bot, ctx, player));
+            }
+            case "LIST", "TASK_LIST" -> {
+                return CompletableFuture.completedFuture(CoraActionRouter.routeAction("TASK_LIST", "", bot, ctx, player));
+            }
+            default -> {
+                return CompletableFuture.completedFuture("Blocked: unknown RAG_AND_TASKS op " + op + " (SEARCH, SAVE, TASK_ADD, TASK_DONE, TASK_LIST)");
+            }
         }
     }
 
@@ -435,11 +874,12 @@ public final class CoraAgentLoop {
             CoraBotEntity bot,
             CoraContextWindow ctx) {
         String lastReply = "";
+        CoraWorldExecutor.Budget budget = new CoraWorldExecutor.Budget();
         int steps = Math.min(MAX_AGENT_STEPS, modelJsonSteps.size());
         for (int i = 0; i < steps; i++) {
             ToolFrame frame = parseToolFrame(modelJsonSteps.get(i));
             lastReply = frame.reply;
-            executeTool(frame, level, player, bot, ctx);
+            executeTool(frame, level, player, bot, ctx, budget);
             if ("DONE".equals(frame.tool)) {
                 break;
             }
@@ -458,9 +898,14 @@ public final class CoraAgentLoop {
         final boolean speak;
         final UUID key;
         final JsonArray history = new JsonArray();
+        final CoraWorldExecutor.Budget budget = new CoraWorldExecutor.Budget();
         int steps;
         String lastReply = "";
         String lastSignature = "";
+        /** Gemma's plan, when it made one: Qwen carries it out. */
+        @Nullable
+        Plan plan;
+        int planIndex;
 
         Run(CommandSourceStack src, String userText, boolean speak) {
             this.src = src;
@@ -476,21 +921,98 @@ public final class CoraAgentLoop {
         }
     }
 
-    /** Starts one turn of the loop for whoever ran the command. Server thread; returns at once, the rest follows the brain's answers. */
+    /** Starts one turn of the loop for whoever ran the command. Server thread; returns at once, the rest follows the models' answers. */
     public static void start(CommandSourceStack src, String userText, boolean speak) {
         Run run = new Run(src, userText, speak);
         if (!BUSY.add(run.key)) {
             src.sendSuccess(() -> Component.literal("[Cora] One moment, I am still working on your last request."), false);
             return;
         }
+        if (needsPlanning(userText) && gemmaWanted()) {
+            askGemma(run);
+        } else {
+            ask(run);
+        }
+    }
+
+    private static void say(Run run, String line) {
+        run.src.sendSuccess(() -> Component.literal(line), false);
+    }
+
+    // ---- tier 1: Gemma plans
+
+    private static void askGemma(Run run) {
+        try {
+            say(run, "[Cora] Thinking it through with Gemma...");
+            String worldView = CoraPerceptionScanner.scanWorldView(run.player, CoraMuleBridge.context());
+            String request = buildPlanRequest(worldView, run.userText, true);          // fold_system: Gemma has no system role
+            CoraMuleBridge.gemmaTransport().send(request).handle((resp, err) -> {
+                run.server.execute(() -> onGemma(run, resp, err));
+                return null;
+            });
+        } catch (RuntimeException e) {
+            run.server.execute(() -> onGemma(run, null, e));
+        }
+    }
+
+    private static void onGemma(Run run, @Nullable CoraMuleBridge.BrainResponse resp, @Nullable Throwable err) {
+        try {
+            if (err != null || resp == null || resp.status() / 100 != 2) {
+                gemmaUnavailable(run);
+                return;
+            }
+            String content = CoraMuleBridge.completionText(resp.body());
+            Plan plan = content == null ? null : parsePlan(content);
+            if (plan == null) {
+                say(run, "[Cora] (Gemma's answer was not a plan; thinking with Qwen on :8082.)");
+                ask(run);
+                return;
+            }
+            if (plan.steps.isEmpty()) {
+                if (plan.reply.isBlank()) {
+                    ask(run);                                                           // nothing to do and nothing to say: let the fast driver have a go
+                    return;
+                }
+                if (run.player != null) {
+                    CoraMuleBridge.showMood(run.player, CoraActionRouter.normalizeMood(plan.mood));
+                }
+                say(run, "[Cora] " + plan.reply);                                      // Gemma answered by itself: a look, an explanation
+                run.lastReply = plan.reply;
+                finish(run);
+                return;
+            }
+            run.plan = plan;
+            StringBuilder line = new StringBuilder("[Cora Plan] ");
+            for (int i = 0; i < plan.steps.size(); i++) {
+                line.append(i == 0 ? "" : " -> ").append(i + 1).append(". ").append(plan.steps.get(i).tool);
+            }
+            say(run, line.toString());
+            ask(run);                                                                   // tier 2: Qwen drives the plan
+        } catch (RuntimeException e) {
+            AirshipMod.LOGGER.warn("/cora planning failed", e);
+            ask(run);
+        }
+    }
+
+    /** Gemma is not loaded (the normal state while Minecraft runs): say so once per backoff window and carry on with Qwen alone, same loop. */
+    private static void gemmaUnavailable(Run run) {
+        boolean first = System.currentTimeMillis() >= gemmaDownUntilMs;
+        gemmaDownUntilMs = System.currentTimeMillis() + GEMMA_BACKOFF_MS;
+        if (first) {
+            say(run, "[Cora] (Gemma on :8081 is not loaded; thinking with Qwen on :8082.)");
+        }
+        AirshipMod.LOGGER.info("Cora: Gemma at {} did not answer; using Qwen alone for {} s", GEMMA_HOST, GEMMA_BACKOFF_MS / 1000);
         ask(run);
     }
+
+    // ---- tier 2: Qwen drives (alone for simple requests, or carrying out Gemma's plan)
 
     private static void ask(Run run) {
         try {
             CoraContextWindow ctx = CoraMuleBridge.context();
             String worldView = CoraPerceptionScanner.scanWorldView(run.player, ctx);
-            String request = buildRequest(worldView, run.userText, run.history);
+            JsonArray plan = run.plan != null && run.steps == 0 ? run.plan.toJson() : null;
+            String request = buildRequest(worldView, run.userText, run.history, plan);
             CoraMuleBridge.brainTransport().send(request).handle((resp, err) -> {
                 run.server.execute(() -> onModel(run, resp, err));
                 return null;
@@ -498,10 +1020,6 @@ public final class CoraAgentLoop {
         } catch (RuntimeException e) {
             run.server.execute(() -> onModel(run, null, e));
         }
-    }
-
-    private static void say(Run run, String line) {
-        run.src.sendSuccess(() -> Component.literal(line), false);
     }
 
     private static void onModel(Run run, @Nullable CoraMuleBridge.BrainResponse resp, @Nullable Throwable err) {
@@ -538,16 +1056,29 @@ public final class CoraAgentLoop {
         }
     }
 
-    /** The brain did not answer: say so by name, and still act on an obvious command with the keyword parser. */
+    /** Qwen did not answer: carry on with Gemma's plan directly when there is one, else say so by name and still act on an obvious command. */
     private static void offline(Run run, @Nullable CoraMuleBridge.BrainResponse resp, @Nullable Throwable err) {
+        if (run.plan != null && run.planIndex < run.plan.steps.size()) {
+            if (run.planIndex == 0) {
+                say(run, "[Cora] (Qwen on :8082 is not answering; running Gemma's plan directly.)");
+            }
+            ToolFrame step = run.plan.steps.get(run.planIndex);
+            step.done = false;
+            process(run, step);
+            return;
+        }
         boolean warming = resp != null && resp.status() == 503 || CoraMuleBridge.brainWarmingUp();
         String line = resp != null && resp.status() != 503
                 ? "[Cora] My brain at " + CoraMuleBridge.BRAIN_HOST + " answered HTTP " + resp.status() + "."
                 : CoraMuleBridge.offlineLine(warming, err);
-        ToolFrame fallback = run.steps == 0 ? fallbackFrame(run.userText) : null;
+        ToolFrame fallback = run.steps == 0 && run.plan == null ? fallbackFrame(run.userText) : null;
         if (fallback == null) {
             say(run, line);
-            BUSY.remove(run.key);
+            if (run.plan != null && !run.lastReply.isBlank()) {
+                finish(run);
+            } else {
+                BUSY.remove(run.key);
+            }
             return;
         }
         say(run, line + " I will act on your words directly.");
@@ -559,39 +1090,78 @@ public final class CoraAgentLoop {
         if (run.player != null) {
             CoraMuleBridge.showMood(run.player, CoraActionRouter.normalizeMood(frame.mood));
         }
-        String result = null;
+        sanitize(frame, run.userText);
+        if (run.plan == null) {
+            reconcile(frame, run.userText);          // not under a plan: Gemma has already read the whole request, and a plan names several blocks and places
+        }
         boolean acts = !frame.tool.equals("NONE") && !frame.tool.equals("DONE");
-        reconcile(frame, run.userText);
-        if (acts) {
-            ServerLevel level = run.level();
-            CoraBotEntity bot = run.player != null ? CoraCompanions.findDrone(level, run.player) : null;
-            result = executeTool(frame, level, run.player, bot, CoraMuleBridge.context());
-            say(run, "[Cora Action] " + frame.tool + ": " + result);
-        }
-        if (!frame.reply.isBlank()) {
-            say(run, "[Cora] " + frame.reply);
-            run.lastReply = frame.reply;
-        }
-        String signature = frame.tool + frame.args;
-        boolean finished = frame.done || !acts || run.steps >= MAX_AGENT_STEPS || signature.equals(run.lastSignature);
-        run.lastSignature = signature;
-        if (finished) {
-            finish(run);
+        if (!acts) {
+            afterTool(run, frame, null);
             return;
         }
-        run.history.add(message("assistant", GSON.toJson(frame)));
-        run.history.add(message("user", "TOOL_RESULT: " + result + "\nContinue with another tool (done=false), or answer DONE if the request is complete."));
-        ask(run);
+        ServerLevel level = run.level();
+        CoraBotEntity bot = run.player != null ? CoraCompanions.findDrone(level, run.player) : null;
+        CompletableFuture<String> result = executeToolAsync(frame, level, run.player, bot, CoraMuleBridge.context(), run.budget);
+        if (result.isDone()) {
+            afterTool(run, frame, result.join());
+        } else {
+            result.whenComplete((r, e) -> run.server.execute(() -> afterTool(run, frame, e != null ? "Blocked: " + e.getClass().getSimpleName() : r)));
+        }
+    }
+
+    /** On the server thread, once a step's tool has finished (or there was none): log it, show the reply, and go on or finish. */
+    private static void afterTool(Run run, ToolFrame frame, @Nullable String result) {
+        try {
+            if (result != null) {
+                CoraMuleBridge.context().recordAction(frame.tool, frame.args.toString(), result);
+                say(run, "[Cora Action] " + frame.tool + ": " + result);
+                if (run.plan != null) {
+                    run.planIndex++;
+                }
+            }
+            if (!frame.reply.isBlank()) {
+                say(run, "[Cora] " + frame.reply);
+                run.lastReply = frame.reply;
+            }
+            boolean acts = result != null;
+            String signature = frame.tool + frame.args;
+            boolean planDone = run.plan == null || run.planIndex >= run.plan.steps.size();
+            boolean finished = !acts || run.steps >= MAX_AGENT_STEPS || signature.equals(run.lastSignature)
+                    || (run.plan == null ? frame.done : planDone);
+            run.lastSignature = signature;
+            if (finished) {
+                finish(run);
+                return;
+            }
+            run.history.add(message("assistant", GSON.toJson(frame)));
+            String next = run.plan != null && run.planIndex < run.plan.steps.size()
+                    ? "\nNEXT PLAN STEP: " + GSON.toJson(run.plan.toJson().get(run.planIndex))
+                    : "";
+            run.history.add(message("user", "TOOL_RESULT: " + result + next + "\nContinue with another tool (done=false), or answer DONE if the request is complete."));
+            ask(run);
+        } catch (RuntimeException e) {
+            AirshipMod.LOGGER.warn("/cora agent loop failed after a tool", e);
+            run.src.sendFailure(Component.literal("[Cora] I lost my train of thought (" + e.getClass().getSimpleName() + "); details are in the log."));
+            BUSY.remove(run.key);
+        }
     }
 
     private static void finish(Run run) {
         BUSY.remove(run.key);
+        String reply = !run.lastReply.isBlank() ? run.lastReply : run.plan != null ? run.plan.reply : "";
+        boolean planFinished = run.plan != null && run.planIndex >= run.plan.steps.size() && !run.plan.reply.isBlank();
+        if (planFinished) {
+            reply = run.plan.reply;                                   // the planner's own summary closes a plan; the step replies were progress narration
+        }
+        if (!reply.isBlank() && !reply.equals(run.lastReply)) {
+            say(run, "[Cora] " + reply);
+        }
         CoraContextWindow ctx = CoraMuleBridge.context();
-        ctx.recordTurn(run.userText, run.lastReply);
+        ctx.recordTurn(run.userText, reply);
         CoraMuleBridge.saveContext(ctx);
-        if (run.speak && !run.lastReply.isBlank()) {
+        if (run.speak && !reply.isBlank()) {
             String mood = run.player != null ? CoraMuleBridge.companion().getMood().name() : "IDLE_SMILE";
-            speak(run.lastReply, mood, problem -> run.server.execute(() -> say(run, "[Cora] (I could not speak aloud: " + problem + ")")));
+            speak(reply, mood, problem -> run.server.execute(() -> say(run, "[Cora] (I could not speak aloud: " + problem + ")")));
         }
     }
 
@@ -603,7 +1173,7 @@ public final class CoraAgentLoop {
     }
 
     /** Speaks a line through the voice server; a refusal or an unreachable server is reported to {@code onProblem}, never swallowed. */
-    public static void speak(String reply, String mood, java.util.function.Consumer<String> onProblem) {
+    public static void speak(String reply, String mood, Consumer<String> onProblem) {
         BiConsumer<String, String> override = speakerForTest;
         if (override != null) {
             override.accept(reply, mood);

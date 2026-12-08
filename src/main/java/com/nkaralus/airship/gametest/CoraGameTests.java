@@ -318,6 +318,8 @@ public final class CoraGameTests {
         int[] status = {200};
         boolean[] offline = {false};
         com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });     // voice is on by default: never reach the real :8085 from a test
+        FakeRag noteRag = new FakeRag();
+        com.nkaralus.airship.cora.CoraAgentLoop.setRagForTest(noteRag);                       // "note ..." saves to Mule: never to the real :8765 from a test
         CoraMuleBridge.setBrainForTest(request -> {
             sent.add(request);
             if (offline[0]) {
@@ -377,6 +379,7 @@ public final class CoraGameTests {
                     int before = sent.size();
                     helper.assertTrue(run(helper, source.apply(note), "cora note the starboard cannon jams") == 1, "/cora note did not run");
                     helper.assertTrue(sent.size() == before + 1 && sent.get(before).contains("note the starboard cannon jams"), "a non-operator's /cora note was not chat");
+                    helper.assertTrue(noteRag.saved.equals(List.of("the starboard cannon jams")), "'note ...' was not saved to Mule RAG (the fake): " + noteRag.saved);
                 })
                 .thenExecuteAfter(2, () -> {
                     offline[0] = true;
@@ -393,6 +396,7 @@ public final class CoraGameTests {
                     CoraMuleBridge.setBrainForTest(null);
                     CoraMuleBridge.setContextForTest(null);
                     com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest(null);
+                    com.nkaralus.airship.cora.CoraAgentLoop.setRagForTest(null);
                 })
                 .thenSucceed();
     }
@@ -434,7 +438,25 @@ public final class CoraGameTests {
 
     // ------------------------------------------------------------------------------------------------ the agent loop: :8082 JSON -> tool -> chat -> voice
 
+    /** Mule RAG for tests: records what would be saved and never touches the network (a test must not write into Cora's real memory). */
+    private static final class FakeRag implements com.nkaralus.airship.cora.CoraAgentLoop.Rag {
+        final List<String> saved = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        @Override
+        public java.util.concurrent.CompletableFuture<String> search(String query) {
+            return java.util.concurrent.CompletableFuture.completedFuture("Mule RAG (test) on \"" + query + "\": 0 docs, 0 notes");
+        }
+
+        @Override
+        public java.util.concurrent.CompletableFuture<Boolean> save(String text) {
+            saved.add(text);
+            return java.util.concurrent.CompletableFuture.completedFuture(true);
+        }
+    }
+
     private static net.minecraft.server.level.ServerPlayer agentPlayer(GameTestHelper helper) {
+        com.nkaralus.airship.cora.CoraAgentLoop.setRagForTest(new FakeRag());
+        System.setProperty("forge.cora.gemma", "off");                           // planning is opt-in per test: none may reach the real :8081
         @SuppressWarnings("removal")
         var sp = helper.makeMockServerPlayerInLevel();                          // a real ServerPlayer, like the one a /cora player is
         Vec3 at = helper.absoluteVec(new Vec3(8.5, 2.0, 8.5));
@@ -453,8 +475,11 @@ public final class CoraGameTests {
 
     private static void resetAgentHooks() {
         CoraMuleBridge.setBrainForTest(null);
+        CoraMuleBridge.setGemmaForTest(null);
         CoraMuleBridge.setContextForTest(null);
         com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest(null);
+        com.nkaralus.airship.cora.CoraAgentLoop.setRagForTest(null);
+        System.clearProperty("forge.cora.gemma");
     }
 
     /**
@@ -680,5 +705,428 @@ public final class CoraGameTests {
             level.removeBlock(stone, false);
         }
         helper.succeed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ two tiers: Gemma :8081 plans, Qwen :8082 drives
+
+    private static String gemmaPlan(String... stepsJson) {
+        return "{\"thought\":\"plan\",\"mood\":\"FOCUSED_SCAN\",\"plan\":[" + String.join(",", stepsJson) + "],\"reply\":\"Gemma's plan is done.\"}";
+    }
+
+    /**
+     * A complex request goes to Gemma (folded system prompt, plan schema), Gemma's ordered plan is handed to Qwen, and Qwen drives it step by step:
+     * the tower really goes up, then the marker, in that order, each logged as a [Cora Action], with the tool results fed back and the final reply spoken.
+     */
+    @GameTest(template = "empty", timeoutTicks = 100, batch = "cora_batch_gemma")
+    public static void coraGemmaPlansAndQwenDrivesThePlanInGame(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        System.clearProperty("forge.cora.gemma");
+        BlockPos tower = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        BlockPos marker = sp.blockPosition().offset(2, 0, 2);
+        List<String> gemmaRequests = new java.util.ArrayList<>();
+        List<String> qwenRequests = new java.util.ArrayList<>();
+        List<String> spoken = new java.util.ArrayList<>();
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> spoken.add(text));
+        CoraMuleBridge.setGemmaForTest(request -> {
+            gemmaRequests.add(request);
+            return brainSays(gemmaPlan(
+                    "{\"tool\":\"FILL_OR_BUILD\",\"args\":{\"block_id\":\"minecraft:glass\",\"shape\":\"tower\",\"height\":3},\"why\":\"the tower\"}",
+                    "{\"tool\":\"PLACE_BLOCK\",\"args\":{\"block_id\":\"minecraft:stone\",\"dx\":2,\"dy\":0,\"dz\":2},\"why\":\"the marker\"}"));
+        });
+        CoraMuleBridge.setBrainForTest(request -> {
+            qwenRequests.add(request);
+            return switch (qwenRequests.size()) {
+                case 1 -> brainSays("{\"tool\":\"FILL_OR_BUILD\",\"args\":{\"block_id\":\"minecraft:glass\",\"shape\":\"tower\",\"height\":3},\"reply\":\"Raising the tower.\",\"done\":false}");
+                case 2 -> brainSays("{\"tool\":\"PLACE_BLOCK\",\"args\":{\"block_id\":\"minecraft:stone\",\"dx\":2,\"dy\":0,\"dz\":2},\"reply\":\"Marking the spot.\",\"done\":false}");
+                default -> brainSays("{\"tool\":\"DONE\",\"args\":{},\"reply\":\"Tower and marker are up.\",\"done\":true}");
+            };
+        });
+        Capture cap = new Capture();
+        run(helper, sourceFor(helper, cap, sp), "cora build a tower of glass and then mark the spot with stone");
+        helper.startSequence()
+                .thenExecuteAfter(12, () -> {
+                    try {
+                        helper.assertTrue(gemmaRequests.size() == 1, "Gemma was asked " + gemmaRequests.size() + " times, expected once");
+                        var gemma = com.google.gson.JsonParser.parseString(gemmaRequests.get(0)).getAsJsonObject();
+                        var messages = gemma.getAsJsonArray("messages");
+                        helper.assertTrue(messages.size() == 1 && messages.get(0).getAsJsonObject().get("role").getAsString().equals("user"),
+                                "fold_system: Gemma has no system role, the rules must be folded into the one user message: " + messages);
+                        String folded = messages.get(0).getAsJsonObject().get("content").getAsString();
+                        helper.assertTrue(folded.contains("Cora's planner") && folded.contains("WORLD_VIEW") && folded.contains("mark the spot with stone"), "the folded message lacks the rules or the request");
+                        helper.assertTrue(gemmaRequests.get(0).contains("cora_plan") && gemmaRequests.get(0).contains("maxItems"), "Gemma was not held to the plan schema");
+                        helper.assertTrue(qwenRequests.size() == 2, "Qwen drove " + qwenRequests.size() + " steps, expected 2 (the plan's two tools; a finished plan needs no DONE round trip)");
+                        helper.assertTrue(qwenRequests.get(0).contains("PLAN (from the planner, 2 steps"), "Gemma's plan was not handed to Qwen");
+                        helper.assertTrue(qwenRequests.get(1).contains("TOOL_RESULT: Placed 3 of 3") && qwenRequests.get(1).contains("NEXT PLAN STEP"), "the tool result and the next plan step were not fed back");
+                        for (int i = 0; i < 3; i++) {
+                            helper.assertTrue(level.getBlockState(tower.above(i)).is(Blocks.GLASS), "glass is missing at height " + i + " of the tower");
+                        }
+                        helper.assertTrue(level.getBlockState(marker).is(Blocks.STONE), "the second plan step did not place the marker: " + level.getBlockState(marker));
+                        helper.assertTrue(cap.has("[Cora Plan] 1. FILL_OR_BUILD -> 2. PLACE_BLOCK") && cap.has("[Cora Action] FILL_OR_BUILD: Placed 3 of 3 minecraft:glass")
+                                && cap.has("[Cora Action] PLACE_BLOCK: Placed minecraft:stone"), cap.lines.toString());
+                        helper.assertTrue(cap.has("[Cora] Raising the tower.") && cap.has("[Cora] Marking the spot."), "the step replies should be shown as progress: " + cap.lines);
+                        helper.assertTrue(spoken.equals(List.of("Gemma's plan is done.")), "only the planner's closing line should be spoken: " + spoken);
+                    } finally {
+                        for (int i = 0; i < 3; i++) {
+                            level.removeBlock(tower.above(i), false);
+                        }
+                        level.removeBlock(marker, false);
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** With :8081 unloaded (the usual state while Minecraft runs) Cora thinks with Qwen alone in the same loop, says so once, and does not ask Gemma again at once. */
+    @GameTest(template = "empty", timeoutTicks = 100, batch = "cora_batch_gemma_off")
+    public static void coraFallsBackToQwenWhenGemmaIsOffline(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        System.clearProperty("forge.cora.gemma");
+        BlockPos tower = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        int[] gemmaCalls = {0};
+        int[] qwenCalls = {0};
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });
+        CoraMuleBridge.setGemmaForTest(request -> {
+            gemmaCalls[0]++;
+            return java.util.concurrent.CompletableFuture.failedFuture(new java.net.ConnectException("refused"));
+        });
+        CoraMuleBridge.setBrainForTest(request -> {
+            qwenCalls[0]++;
+            return brainSays("{\"tool\":\"FILL_OR_BUILD\",\"args\":{\"block_id\":\"minecraft:glass\",\"shape\":\"tower\",\"height\":2},\"reply\":\"Done with Qwen alone.\",\"done\":true}");
+        });
+        Capture first = new Capture();
+        Capture second = new Capture();
+        run(helper, sourceFor(helper, first, sp), "cora build a tower of glass and then tell me what you see");
+        helper.startSequence()
+                .thenExecuteAfter(8, () -> {
+                    helper.assertTrue(gemmaCalls[0] == 1 && qwenCalls[0] == 1, "gemma " + gemmaCalls[0] + " qwen " + qwenCalls[0]);
+                    helper.assertTrue(first.has("Gemma on :8081 is not loaded; thinking with Qwen on :8082"), "the fallback was not announced: " + first.lines);
+                    helper.assertTrue(level.getBlockState(tower).is(Blocks.GLASS) && level.getBlockState(tower.above()).is(Blocks.GLASS), "Qwen alone did not do the job: " + first.lines);
+                    level.removeBlock(tower, false);
+                    level.removeBlock(tower.above(), false);
+                    run(helper, sourceFor(helper, second, sp), "cora build a tower of glass and then tell me what you see");
+                })
+                .thenExecuteAfter(8, () -> {
+                    try {
+                        helper.assertTrue(gemmaCalls[0] == 1, "Gemma was asked again straight away (" + gemmaCalls[0] + " calls): an unloaded model must be skipped for a while");
+                        helper.assertTrue(qwenCalls[0] == 2 && level.getBlockState(tower).is(Blocks.GLASS), "the second request did not run on Qwen: " + second.lines);
+                        helper.assertTrue(!second.has("Gemma on :8081"), "the offline notice is shown once, not on every request: " + second.lines);
+                    } finally {
+                        level.removeBlock(tower, false);
+                        level.removeBlock(tower.above(), false);
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** Gemma can answer by itself (an empty plan with a reply: a look, an explanation); an unusable Gemma answer falls through to Qwen. */
+    @GameTest(template = "empty", timeoutTicks = 80, batch = "cora_batch_gemma_answers")
+    public static void coraGemmaAnswersAlonePerceptionQuestionsAndGarbageFallsToQwen(GameTestHelper helper) {
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        System.clearProperty("forge.cora.gemma");
+        List<String> spoken = new java.util.ArrayList<>();
+        int[] qwenCalls = {0};
+        String[] gemmaSays = {"{\"thought\":\"look\",\"plan\":[],\"reply\":\"I see open sky and one stone block ahead.\"}"};
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> spoken.add(text));
+        CoraMuleBridge.setGemmaForTest(request -> brainSays(gemmaSays[0]));
+        CoraMuleBridge.setBrainForTest(request -> {
+            qwenCalls[0]++;
+            return brainSays("{\"tool\":\"NONE\",\"args\":{},\"reply\":\"Qwen here.\",\"done\":true}");
+        });
+        Capture look = new Capture();
+        Capture garbage = new Capture();
+        run(helper, sourceFor(helper, look, sp), "cora what do you see around us");
+        helper.startSequence()
+                .thenExecuteAfter(4, () -> {
+                    helper.assertTrue(look.has("[Cora] I see open sky and one stone block ahead.") && qwenCalls[0] == 0, "Gemma's own answer was not used directly: " + look.lines + " qwen " + qwenCalls[0]);
+                    helper.assertTrue(spoken.equals(List.of("I see open sky and one stone block ahead.")), "Gemma's answer was not spoken: " + spoken);
+                    gemmaSays[0] = "I think you should look over there, Captain.";                         // prose, not a plan
+                    run(helper, sourceFor(helper, garbage, sp), "cora what do you see around us");
+                })
+                .thenExecuteAfter(6, () -> {
+                    try {
+                        helper.assertTrue(garbage.has("Gemma's answer was not a plan") && garbage.has("[Cora] Qwen here.") && qwenCalls[0] == 1, "garbage from Gemma did not fall through to Qwen: " + garbage.lines);
+                    } finally {
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** With Qwen down after Gemma planned, the plan still runs: Cora never stalls. */
+    @GameTest(template = "empty", timeoutTicks = 100, batch = "cora_batch_qwen_off")
+    public static void coraRunsGemmasPlanDirectlyWhenQwenIsOffline(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        System.clearProperty("forge.cora.gemma");
+        BlockPos tower = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });
+        CoraMuleBridge.setGemmaForTest(request -> brainSays(gemmaPlan(
+                "{\"tool\":\"FILL_OR_BUILD\",\"args\":{\"block_id\":\"minecraft:glass\",\"shape\":\"tower\",\"height\":2}}",
+                "{\"tool\":\"PLACE_BLOCK\",\"args\":{\"block_id\":\"minecraft:stone\",\"dx\":3,\"dy\":0,\"dz\":3}}")));
+        CoraMuleBridge.setBrainForTest(request -> java.util.concurrent.CompletableFuture.failedFuture(new java.net.ConnectException("refused")));
+        BlockPos marker = sp.blockPosition().offset(3, 0, 3);
+        Capture cap = new Capture();
+        run(helper, sourceFor(helper, cap, sp), "cora build a tower of glass and then mark the spot with stone");
+        helper.startSequence()
+                .thenExecuteAfter(14, () -> {
+                    try {
+                        helper.assertTrue(cap.has("running Gemma's plan directly"), "the fallback was not announced: " + cap.lines);
+                        helper.assertTrue(level.getBlockState(tower).is(Blocks.GLASS) && level.getBlockState(tower.above()).is(Blocks.GLASS) && level.getBlockState(marker).is(Blocks.STONE),
+                                "the plan did not run without Qwen: " + cap.lines);
+                        helper.assertTrue(cap.has("[Cora] Gemma's plan is done."), "the plan's own reply was not shown: " + cap.lines);
+                    } finally {
+                        level.removeBlock(tower, false);
+                        level.removeBlock(tower.above(), false);
+                        level.removeBlock(marker, false);
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** Routing: short direct commands stay on Qwen, complex / multi-step / spatial requests are for Gemma. */
+    @GameTest(template = "empty")
+    public static void coraRoutesComplexRequestsToGemmaAndSimpleOnesToQwen(GameTestHelper helper) {
+        for (String simple : new String[]{"place oak planks", "turn left", "fire port", "how are you", "set cruise"}) {
+            helper.assertTrue(!com.nkaralus.airship.cora.CoraAgentLoop.needsPlanning(simple), "'" + simple + "' should go straight to Qwen");
+        }
+        for (String complex : new String[]{"build a tower and then mark it", "what do you see around us", "build a house", "find the nearest chest",
+                "first dock the ship, next repair it and finally take me to the emitter"}) {
+            helper.assertTrue(com.nkaralus.airship.cora.CoraAgentLoop.needsPlanning(complex), "'" + complex + "' should be planned by Gemma");
+        }
+        helper.succeed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ full in-game access
+
+    /**
+     * Every in-game tool, executed on the server tick through the same entry point the loop uses: place / break (budgeted and bounded), fill a pattern
+     * (capped at 64 blocks), use a lever, work a barrel (inspect, take, deposit, equip), interact with and mount a boat, search and save Mule RAG and keep
+     * tasks, send the drone to the emitter and bring it back, and repair a damaged hull.
+     */
+    @GameTest(template = "empty", timeoutTicks = 100, batch = "cora_batch_tools")
+    public static void coraFullInGameAccessToolsExecuteOnTheServerTick(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
+        CoraMuleBridge.setContextForTest(ctx);
+        var sp = agentPlayer(helper);
+        var budget = new com.nkaralus.airship.cora.CoraWorldExecutor.Budget();
+        java.util.function.BiFunction<String, String, String> tool = (name, argsJson) -> {
+            var frame = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+            frame.tool = name;
+            frame.args = com.google.gson.JsonParser.parseString(argsJson).getAsJsonObject();
+            return com.nkaralus.airship.cora.CoraAgentLoop.executeTool(frame, level, sp, com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp), ctx, budget);
+        };
+        BlockPos ahead = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        BlockPos far = sp.blockPosition().offset(40, 0, 0);
+        List<BlockPos> cleanup = new java.util.ArrayList<>(List.of(ahead));
+        try {
+            // PLACE_BLOCK / BREAK_BLOCK at the crosshair, then bounds: too far away, unknown block
+            String r = tool.apply("PLACE_BLOCK", "{\"block_id\":\"minecraft:stone\"}");
+            helper.assertTrue(r.startsWith("Placed minecraft:stone") && level.getBlockState(ahead).is(Blocks.STONE), "PLACE_BLOCK: " + r);
+            BlockPos here = sp.blockPosition();
+            r = tool.apply("BREAK_BLOCK", "{\"dx\":" + (ahead.getX() - here.getX()) + ",\"dy\":" + (ahead.getY() - here.getY()) + ",\"dz\":" + (ahead.getZ() - here.getZ()) + "}");
+            helper.assertTrue(r.startsWith("Broke block") && level.isEmptyBlock(ahead), "BREAK_BLOCK: " + r);
+            var farBefore = level.getBlockState(far);                                  // GameTest walls each test in with barrier blocks: whatever is there must stay
+            r = tool.apply("PLACE_BLOCK", "{\"block_id\":\"minecraft:stone\",\"x\":" + far.getX() + ",\"y\":" + far.getY() + ",\"z\":" + far.getZ() + "}");
+            helper.assertTrue(r.startsWith("Blocked:") && r.contains("blocks from you"), "reach limit: " + r);
+            helper.assertTrue(level.getBlockState(far) == farBefore, "the far block was changed anyway: " + farBefore + " -> " + level.getBlockState(far) + " at " + far);
+            helper.assertTrue(tool.apply("PLACE_BLOCK", "{\"block_id\":\"minecraft:not_a_block\"}").startsWith("Blocked: unknown block"), "unknown block");
+
+            // FILL_OR_BUILD: a 10 x 10 x 10 box is far over the cap: exactly 64 blocks are placed, and the request's budget is then spent
+            var plan = new com.nkaralus.airship.cora.CoraWorldExecutor.Budget();
+            r = com.nkaralus.airship.cora.CoraWorldExecutor.fillOrBuild(level, sp, com.google.gson.JsonParser.parseString(
+                    "{\"block_id\":\"minecraft:glass\",\"shape\":\"box\",\"length\":10,\"width\":10,\"height\":10,\"dx\":4,\"dy\":0,\"dz\":-6}").getAsJsonObject(), plan);
+            int glass = 0;
+            for (BlockPos pos : BlockPos.betweenClosed(here.offset(-12, -1, -12), here.offset(12, 12, 12))) {          // facing south, the box width runs west
+                if (level.getBlockState(pos).is(Blocks.GLASS)) {
+                    glass++;
+                    cleanup.add(pos.immutable());
+                }
+            }
+            helper.assertTrue(glass == 64 && r.contains("capped at 64"), "FILL_OR_BUILD placed " + glass + " glass blocks, expected exactly 64: " + r);
+            helper.assertTrue(plan.left() == 0, "the budget was not used up: " + plan.left());
+            helper.assertTrue(com.nkaralus.airship.cora.CoraWorldExecutor.placeBlock(level, sp, ahead, "minecraft:stone", plan).contains("64-block budget"), "a spent budget must refuse more blocks");
+
+            // USE_BLOCK_OR_ITEM: a lever on a stone block
+            BlockPos base = here.offset(-3, 0, 0);
+            BlockPos lever = base.above();
+            level.setBlock(base, Blocks.STONE.defaultBlockState(), 3);
+            level.setBlock(lever, Blocks.LEVER.defaultBlockState().setValue(net.minecraft.world.level.block.LeverBlock.FACE, net.minecraft.world.level.block.state.properties.AttachFace.FLOOR), 3);
+            cleanup.add(base);
+            cleanup.add(lever);
+            r = tool.apply("USE_BLOCK_OR_ITEM", "{\"target\":\"block\",\"x\":" + lever.getX() + ",\"y\":" + lever.getY() + ",\"z\":" + lever.getZ() + "}");
+            helper.assertTrue(r.startsWith("Used minecraft:lever") && level.getBlockState(lever).getValue(net.minecraft.world.level.block.LeverBlock.POWERED), "USE_BLOCK_OR_ITEM on a lever: " + r);
+            helper.assertTrue(tool.apply("USE_BLOCK_OR_ITEM", "{\"target\":\"item\"}").startsWith("Blocked: nothing in your hand"), "an empty hand must say so");
+
+            // OPEN_AND_TRANSFER: a barrel
+            BlockPos barrel = here.offset(0, 0, -3);
+            level.setBlock(barrel, Blocks.BARREL.defaultBlockState(), 3);
+            cleanup.add(barrel);
+            var container = (net.minecraft.world.Container) level.getBlockEntity(barrel);
+            container.setItem(0, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COBBLESTONE, 10));
+            String at = ",\"x\":" + barrel.getX() + ",\"y\":" + barrel.getY() + ",\"z\":" + barrel.getZ();
+            r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"inspect\"" + at + "}");
+            helper.assertTrue(r.contains("10x cobblestone") && r.contains("26 of 27 slots free"), "inspect: " + r);
+            r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"take\",\"item\":\"cobblestone\",\"count\":4" + at + "}");
+            helper.assertTrue(r.startsWith("Took 4x minecraft:cobblestone") && container.getItem(0).getCount() == 6, "take: " + r + " left " + container.getItem(0));
+            helper.assertTrue(sp.getInventory().countItem(net.minecraft.world.item.Items.COBBLESTONE) == 4, "the taken items are not in the player's inventory");
+            r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"deposit\",\"item\":\"cobblestone\",\"count\":3" + at + "}");
+            helper.assertTrue(r.startsWith("Deposited 3x") && container.getItem(0).getCount() == 9 && sp.getInventory().countItem(net.minecraft.world.item.Items.COBBLESTONE) == 1, "deposit: " + r);
+            sp.getInventory().add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.IRON_HELMET));
+            r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"equip\",\"item\":\"iron_helmet\"}");
+            helper.assertTrue(r.startsWith("Equipped") && sp.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.HEAD).is(net.minecraft.world.item.Items.IRON_HELMET), "equip on the player: " + r);
+
+            // the drone: equip it, send it to the emitter, dock (the item goes with her), follow (and back again)
+            helper.assertTrue(com.nkaralus.airship.cora.CoraCompanions.summon(sp).ok(), "could not wake the drone");
+            var drone = com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp);
+            r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"equip\",\"item\":\"cobblestone\",\"to\":\"cora\"}");
+            helper.assertTrue(r.startsWith("I am holding") && drone.getMainHandItem().is(net.minecraft.world.item.Items.COBBLESTONE), "equip to Cora: " + r);
+            BlockPos emitter = here.offset(4, 0, 4);
+            level.setBlock(emitter, com.nkaralus.airship.cora.CoraRegistry.HOLO_EMITTER.get().defaultBlockState(), 3);
+            cleanup.add(emitter);
+            r = tool.apply("MOVE_TO", "{\"target\":\"emitter\"}");
+            helper.assertTrue(r.startsWith("Flying to") && drone.isOnErrand(), "MOVE_TO emitter: " + r);
+            helper.assertTrue(tool.apply("FOLLOW_PLAYER", "{}").startsWith("Following") && !drone.isOnErrand(), "FOLLOW_PLAYER did not end the errand");
+            helper.assertTrue(com.nkaralus.airship.cora.CoraCompanions.dock(sp).ok(), "could not dock");
+            var holo = com.nkaralus.airship.cora.CoraCompanions.findHologram(level, sp);
+            helper.assertTrue(holo != null && holo.getMainHandItem().is(net.minecraft.world.item.Items.COBBLESTONE), "the held item was lost in the dock");
+            helper.assertTrue(com.nkaralus.airship.cora.CoraCompanions.follow(sp).ok(), "could not follow");
+            var back = com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp);
+            helper.assertTrue(back != null && back.getMainHandItem().is(net.minecraft.world.item.Items.COBBLESTONE), "the held item was lost coming back out");
+            r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"unequip\"}");
+            helper.assertTrue(r.startsWith("Gave you back") && back.getMainHandItem().isEmpty() && sp.getInventory().countItem(net.minecraft.world.item.Items.COBBLESTONE) >= 1, "unequip: " + r);
+            back.discard();
+
+            // INTERACT_ENTITY: a boat
+            var boat = new net.minecraft.world.entity.vehicle.Boat(level, sp.getX() + 1.5, sp.getY(), sp.getZ());
+            level.addFreshEntity(boat);
+            r = tool.apply("INTERACT_ENTITY", "{\"action\":\"info\",\"type\":\"boat\"}");
+            helper.assertTrue(r.contains("boat"), "info: " + r);
+            r = tool.apply("INTERACT_ENTITY", "{\"action\":\"mount\",\"type\":\"boat\"}");
+            helper.assertTrue(r.startsWith("You mount") && sp.getVehicle() == boat, "mount: " + r);
+            helper.assertTrue(tool.apply("INTERACT_ENTITY", "{\"action\":\"dismount\"}").equals("You dismount") && sp.getVehicle() == null, "dismount");
+            boat.discard();
+
+            // RAG_AND_TASKS: Mule RAG (faked) and the context window's tasks
+            com.nkaralus.airship.cora.CoraAgentLoop.setRagForTest(new com.nkaralus.airship.cora.CoraAgentLoop.Rag() {
+                @Override public java.util.concurrent.CompletableFuture<String> search(String query) {
+                    return java.util.concurrent.CompletableFuture.completedFuture("Mule RAG on \"" + query + "\": 2 docs, 1 notes");
+                }
+                @Override public java.util.concurrent.CompletableFuture<Boolean> save(String text) {
+                    return java.util.concurrent.CompletableFuture.completedFuture(!text.contains("fail"));
+                }
+            });
+            helper.assertTrue(tool.apply("RAG_AND_TASKS", "{\"op\":\"SEARCH\",\"text\":\"hull plans\"}").equals("Mule RAG on \"hull plans\": 2 docs, 1 notes"), "RAG search");
+            helper.assertTrue(tool.apply("RAG_AND_TASKS", "{\"op\":\"SAVE\",\"text\":\"remember the dock\"}").startsWith("Saved to Mule RAG"), "RAG save");
+            helper.assertTrue(tool.apply("RAG_AND_TASKS", "{\"op\":\"SAVE\",\"text\":\"fail\"}").startsWith("Blocked: Mule RAG is offline"), "a failed save must say so");
+            helper.assertTrue(tool.apply("RAG_AND_TASKS", "{\"op\":\"TASK_ADD\",\"goal\":\"fix the rudder\"}").startsWith("Added task T1") && ctx.active_tasks.size() == 1, "task add");
+            helper.assertTrue(tool.apply("RAG_AND_TASKS", "{\"op\":\"TASK_DONE\",\"goal\":\"T1\"}").startsWith("Completed task T1"), "task done");
+
+            // REPAIR_SHIP_HULL: damage five hull blocks (never the Helm), then restore them all
+            BlockPos helm = helper.absolutePos(new BlockPos(24, 8, 40));
+            helper.assertTrue(com.nkaralus.airship.item.ShipKitItem.deploy(level, com.nkaralus.airship.item.ShipKitItem.ShipClass.FIGHTER, helm, net.minecraft.core.Direction.NORTH), "no room for the ship");
+            var ship = com.nkaralus.airship.ship.ShipLauncher.launch(level, helm, sp);
+            int before = ship.getBlockCount();
+            helper.assertTrue(!ship.damageHull(0, 0, 0), "the Helm must never be damaged");
+            int knocked = ship.damageHull(List.of(new int[]{0, -1, 0}, new int[]{0, -1, 1}, new int[]{0, -1, 2}, new int[]{1, -1, 1}, new int[]{-1, -1, 1}));
+            helper.assertTrue(knocked == 5 && ship.getBlockCount() == before - 5 && ship.getDamagedCount() == 5, "damage: removed " + knocked + ", blocks " + ship.getBlockCount() + " of " + before);
+            helper.assertTrue(ship.getTier() == com.nkaralus.airship.ship.ShipTuning.Tier.FIGHTER, "losing blocks changed the ship's class");
+            r = tool.apply("REPAIR_SHIP_HULL", "{}");
+            helper.assertTrue(r.startsWith("Repaired 5 hull blocks") && ship.getBlockCount() == before && ship.getDamagedCount() == 0, "repair: " + r + " blocks " + ship.getBlockCount() + " of " + before);
+            helper.assertTrue(tool.apply("REPAIR_SHIP_HULL", "{}").startsWith("The hull is whole"), "a whole hull must say so");
+            ship.dockToWorld();
+        } finally {
+            for (BlockPos pos : cleanup) {
+                level.removeBlock(pos, false);
+            }
+            resetAgentHooks();
+        }
+        helper.succeed();
+    }
+
+    /**
+     * What a real 4B model got wrong when it was tried on :8082, as regression cases: it filled in every key of the prompt's helm example (a dock and a
+     * cruise nobody asked for), wrote a key with a leading space, turned the wrong way for "port", called "remember ..." plain talk, sent "hop on that horse"
+     * to a block and "equip the iron helmet" to the helm. The player's own words win, and nothing risky happens unasked.
+     */
+    @GameTest(template = "empty")
+    public static void coraCorrectsWhatASmallModelGetsWrong(GameTestHelper helper) {
+        var loop = com.nkaralus.airship.cora.CoraAgentLoop.class;
+        var frame = com.nkaralus.airship.cora.CoraAgentLoop.parseFrameLenient(
+                "{\"tool\":\"HELM_SET\",\"args\":{\" altitude\":100,\"cruise\":true,\"level_hold\":true,\"dock\":true,\"heading\":\"north\",\"turn_degrees\":90},\"reply\":\"Aye.\",\"done\":true}");
+        helper.assertTrue(frame != null && frame.args.has("altitude") && !frame.args.has(" altitude"), "a key with a leading space was not trimmed: " + frame.args);
+        com.nkaralus.airship.cora.CoraAgentLoop.sanitize(frame, "turn the ship 90 degrees to port and climb to altitude 100");
+        helper.assertTrue(!frame.args.has("cruise") && !frame.args.has("dock") && !frame.args.has("level_hold") && !frame.args.has("heading"),
+                "unasked cruise / dock / level hold / heading survived: " + frame.args);
+        helper.assertTrue(frame.args.get("turn_degrees").getAsInt() == -90 && frame.args.get("altitude").getAsInt() == 100, "'to port' must turn left: " + frame.args);
+
+        var asked = com.nkaralus.airship.cora.CoraAgentLoop.parseFrameLenient("{\"tool\":\"HELM_SET\",\"args\":{\"dock\":true,\"cruise\":true,\"heading\":\"north\"},\"reply\":\"\",\"done\":true}");
+        com.nkaralus.airship.cora.CoraAgentLoop.sanitize(asked, "dock the ship, then cruise north");
+        helper.assertTrue(asked.args.has("dock") && asked.args.has("cruise") && asked.args.has("heading"), "what the player asked for must stay: " + asked.args);
+
+        var talk = com.nkaralus.airship.cora.CoraAgentLoop.parseFrameLenient("{\"tool\":\"NONE\",\"args\":{},\"reply\":\"Noted.\",\"done\":true}");
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(talk, "remember that the dock is to the north");
+        helper.assertTrue(talk.tool.equals("RAG_AND_TASKS") && talk.args.get("op").getAsString().equals("SAVE") && talk.args.get("text").getAsString().equals("the dock is to the north"),
+                "remember was not turned into a save: " + talk.tool + " " + talk.args);
+
+        var ride = com.nkaralus.airship.cora.CoraAgentLoop.parseFrameLenient("{\"tool\":\"USE_BLOCK_OR_ITEM\",\"args\":{\"target\":\"block\"},\"reply\":\"\",\"done\":true}");
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(ride, "hop on that horse");
+        helper.assertTrue(ride.tool.equals("INTERACT_ENTITY") && ride.args.get("action").getAsString().equals("mount") && ride.args.get("type").getAsString().equals("horse"),
+                "'hop on that horse' was not a mount: " + ride.tool + " " + ride.args);
+        var helmUse = com.nkaralus.airship.cora.CoraAgentLoop.parseFrameLenient("{\"tool\":\"USE_BLOCK_OR_ITEM\",\"args\":{\"target\":\"helm\"},\"reply\":\"\",\"done\":true}");
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(helmUse, "take the helm of the ship");
+        helper.assertTrue(helmUse.tool.equals("USE_BLOCK_OR_ITEM") && helmUse.args.get("target").getAsString().equals("helm"), "taking the helm must stay a helm use: " + helmUse.args);
+
+        var helmet = com.nkaralus.airship.cora.CoraAgentLoop.parseFrameLenient("{\"tool\":\"USE_BLOCK_OR_ITEM\",\"args\":{\"target\":\"helm\"},\"reply\":\"\",\"done\":true}");
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(helmet, "equip the iron helmet");
+        helper.assertTrue(helmet.tool.equals("OPEN_AND_TRANSFER") && helmet.args.get("action").getAsString().equals("equip") && helmet.args.get("item").getAsString().equals("minecraft:iron_helmet")
+                && helmet.args.get("to").getAsString().equals("player"), "'equip the iron helmet' was not an equip: " + helmet.tool + " " + helmet.args);
+
+        var add = com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("add a task to fix the rudder");
+        helper.assertTrue(add != null && add.tool.equals("RAG_AND_TASKS") && add.args.get("op").getAsString().equals("TASK_ADD") && add.args.get("goal").getAsString().equals("fix the rudder"), "task add: " + (add == null ? null : add.args));
+        var done = com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("finish task t2");
+        helper.assertTrue(done != null && done.args.get("op").getAsString().equals("TASK_DONE") && done.args.get("goal").getAsString().equals("T2"), "task done");
+        helper.assertTrue(com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("list my tasks").args.get("op").getAsString().equals("TASK_LIST"), "task list");
+        helper.assertTrue(com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("what is the weather like") == null, "chit-chat must not become a command");
+        helper.succeed();
+    }
+
+    /** HELM_SET with structured args really flies the ship: the altitude is reached and held, the heading is turned to (the short way), turn_degrees is relative. */
+    @GameTest(template = "empty", timeoutTicks = 200, batch = "cora_batch_helm_autopilot")
+    public static void coraHelmSetAltitudeHeadingAndTurnReallyFlyTheShip(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        BlockPos helm = helper.absolutePos(new BlockPos(24, 8, 40));
+        helper.assertTrue(com.nkaralus.airship.item.ShipKitItem.deploy(level, com.nkaralus.airship.item.ShipKitItem.ShipClass.FIGHTER, helm, net.minecraft.core.Direction.NORTH), "no room for the ship");
+        var ship = com.nkaralus.airship.ship.ShipLauncher.launch(level, helm, sp);
+        helper.assertTrue(ship != null && ship.isPilot(sp), "the player is not the pilot");
+        double startY = ship.getY();
+        var args = com.google.gson.JsonParser.parseString("{\"altitude\":" + (startY + 5) + ",\"heading\":\"east\",\"level_hold\":true,\"cruise\":false}").getAsJsonObject();
+        String r = com.nkaralus.airship.cora.CoraWorldExecutor.helmSet(level, ship, sp, args);
+        helper.assertTrue(r.contains("lying to altitude") && r.contains("heading 90") && r.contains("level hold ON") && r.contains("cruise OFF"), "HELM_SET said: " + r);
+        helper.assertTrue(com.nkaralus.airship.cora.CoraWorldExecutor.helmSet(level, ship, sp, com.google.gson.JsonParser.parseString("{\"altitude\":99999}").getAsJsonObject()).startsWith("Blocked: altitude"), "an impossible altitude must be refused");
+        helper.startSequence()
+                .thenExecuteAfter(80, () -> {
+                    helper.assertTrue(Math.abs(ship.getY() - (startY + 5)) < 0.6, "the ship did not reach and hold the altitude: " + ship.getY() + " vs " + (startY + 5));
+                    helper.assertTrue(Math.abs(net.minecraft.util.Mth.wrapDegrees(ship.getYRot() - 90.0f)) < 1.0f, "the ship did not turn to the east: yaw " + ship.getYRot());
+                    helper.assertTrue(!ship.hasAutopilotTarget(), "the autopilot did not finish");
+                    String turn = com.nkaralus.airship.cora.CoraWorldExecutor.helmSet(level, ship, sp, com.google.gson.JsonParser.parseString("{\"turn_degrees\":-90}").getAsJsonObject());
+                    helper.assertTrue(turn.contains("90 degrees to port"), turn);
+                })
+                .thenExecuteAfter(40, () -> {
+                    helper.assertTrue(Math.abs(net.minecraft.util.Mth.wrapDegrees(ship.getYRot())) < 1.0f, "turn_degrees -90 from east did not come back to north: yaw " + ship.getYRot());
+                    helper.assertTrue(Math.abs(ship.getY() - (startY + 5)) < 0.6, "the ship left its altitude while turning: " + ship.getY());
+                    resetAgentHooks();
+                })
+                .thenSucceed();
     }
 }
