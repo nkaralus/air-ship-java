@@ -6,7 +6,8 @@ import net.minecraft.client.Minecraft;
 public final class ClientHooks {
     private ClientHooks() {}
 
-    public static void openFlightControls() {
-        Minecraft.getInstance().setScreen(new FlightControlsScreen());
+    /** Opens the Airship Helm menu (Exit Helm, Level Altitude Hold, Cruise, Dock, broadsides). Client only. */
+    public static void openHelmScreen() {
+        Minecraft.getInstance().setScreen(new AirshipHelmScreen());
     }
 }

@@ -20,17 +20,24 @@ import org.lwjgl.glfw.GLFW;
 import java.util.List;
 
 /**
- * The pilot's controls on the client. W/A/S/D steer through vanilla input; here: Jump climbs, Sneak or Ctrl descends, R / Left-Click fire all
- * broadsides, Z port, X starboard, C cruise mode, H dock and hover, G the Flight Controls screen, B the 1st / 3rd person chase camera.
+ * The pilot's controls on the client. W/S thrust and A/D steer, Jump climbs, Ctrl descends, Left Shift leaves the Helm (vanilla sneak-to-dismount),
+ * R opens the Helm menu, X exits the Helm, Y / Left-Click fire all broadsides, Z port, U starboard, C cruise mode, H dock, G the Helm menu too,
+ * B the 1st / 3rd person chase camera.
+ *
+ * W/A/S/D are read straight from the key mappings and sent as orders EVERY tick. Vanilla's LocalPlayer only copies them into zza / xxa while the
+ * player is the camera entity, and the chase camera makes the ship the camera entity, so a real client's zza / xxa stay 0 (a mock player's never do).
  * Cora Push-to-Talk is held while EITHER V or the mouse side button (Button 4) is down; both are rebindable in Controls -> Key Binds.
  * The client only sends orders; the server checks the seat and the cooldowns.
  */
 @EventBusSubscriber(modid = AirshipMod.MOD_ID, value = Dist.CLIENT)
 public final class ClientInput {
     private static final String CATEGORY = "key.categories.airship";
-    public static final KeyMapping FIRE_CANNONS = new KeyMapping("key.airship.fire_cannons", InputConstants.KEY_R, CATEGORY);
+    public static final KeyMapping FIRE_CANNONS = new KeyMapping("key.airship.fire_cannons", InputConstants.KEY_Y, CATEGORY);
     public static final KeyMapping FIRE_PORT = new KeyMapping("key.airship.fire_port", InputConstants.KEY_Z, CATEGORY);
-    public static final KeyMapping FIRE_STARBOARD = new KeyMapping("key.airship.fire_starboard", InputConstants.KEY_X, CATEGORY);
+    public static final KeyMapping FIRE_STARBOARD = new KeyMapping("key.airship.fire_starboard", InputConstants.KEY_U, CATEGORY);
+    /** R opens the Airship Helm menu; X leaves the Helm (both rebindable). */
+    public static final KeyMapping HELM_MENU = new KeyMapping("key.airship.helm_menu", InputConstants.KEY_R, CATEGORY);
+    public static final KeyMapping EXIT_HELM = new KeyMapping("key.airship.exit_helm", InputConstants.KEY_X, CATEGORY);
     public static final KeyMapping CRUISE = new KeyMapping("key.airship.cruise", InputConstants.KEY_C, CATEGORY);
     /** Dock moved from V to H so V is free for Cora Push-to-Talk (two bindings on one key would both fire). */
     public static final KeyMapping DOCK = new KeyMapping("key.airship.dock", InputConstants.KEY_H, CATEGORY);
@@ -40,7 +47,7 @@ public final class ClientInput {
     public static final KeyMapping CORA_PTT = new KeyMapping("key.airship.cora_ptt", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_V, CATEGORY);
     /** Mouse side button by default; rebind to MB3, MB4 or MB5 in Controls -> Key Binds. */
     public static final KeyMapping CORA_PTT_MOUSE = new KeyMapping("key.airship.cora_ptt_mouse", InputConstants.Type.MOUSE, GLFW.GLFW_MOUSE_BUTTON_4, CATEGORY);
-    public static final List<KeyMapping> KEYS = List.of(FIRE_CANNONS, FIRE_PORT, FIRE_STARBOARD, CRUISE, DOCK, CONTROLS, CAMERA, DESCEND, CORA_PTT, CORA_PTT_MOUSE);
+    public static final List<KeyMapping> KEYS = List.of(FIRE_CANNONS, FIRE_PORT, FIRE_STARBOARD, CRUISE, DOCK, CONTROLS, CAMERA, DESCEND, CORA_PTT, CORA_PTT_MOUSE, HELM_MENU, EXIT_HELM);
 
     /** Chase camera: 8 blocks behind the stern, 3.5 blocks up (see AirshipEntity#getEyeHeight and the distance event below). */
     private static boolean chase = true;
@@ -75,7 +82,7 @@ public final class ClientInput {
                 mc.setCameraEntity(mc.player);
             }
             while (FIRE_CANNONS.consumeClick() || FIRE_PORT.consumeClick() || FIRE_STARBOARD.consumeClick() || CRUISE.consumeClick()
-                    || DOCK.consumeClick() || CONTROLS.consumeClick() || CAMERA.consumeClick()) {
+                    || DOCK.consumeClick() || CONTROLS.consumeClick() || CAMERA.consumeClick() || HELM_MENU.consumeClick() || EXIT_HELM.consumeClick()) {
                 // not aboard: swallow the clicks
             }
             return;
@@ -103,16 +110,19 @@ public final class ClientInput {
         while (DOCK.consumeClick()) {
             send(ShipCommand.DOCK);
         }
-        while (CONTROLS.consumeClick()) {
-            ClientHooks.openFlightControls();
+        while (CONTROLS.consumeClick() | HELM_MENU.consumeClick()) {      // non-short-circuit: both keys are consumed
+            ClientHooks.openHelmScreen();
+        }
+        while (EXIT_HELM.consumeClick()) {
+            send(ShipCommand.LEAVE_HELM);
         }
         while (CAMERA.consumeClick()) {
             toggleChaseCamera();
         }
-        if (mc.screen == null && mc.player.tickCount % 2 == 0) {
+        if (mc.screen == null) {                           // every tick: the server treats an order as fresh for 2 ticks, so a gap would cut the thrust
             if (mc.options.keyJump.isDown()) {
                 send(ShipCommand.ASCEND);
-            } else if (mc.options.keyShift.isDown() || DESCEND.isDown()) {
+            } else if (DESCEND.isDown()) {                  // Left Shift is not descend any more: it leaves the Helm
                 send(ShipCommand.DESCEND);
             }
             if (mc.options.keyUp.isDown()) {

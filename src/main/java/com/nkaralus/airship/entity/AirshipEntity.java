@@ -1,6 +1,7 @@
 package com.nkaralus.airship.entity;
 
 import com.nkaralus.airship.block.CannonBlock;
+import com.nkaralus.airship.client.ClientHooks;
 import com.nkaralus.airship.registry.ModBlocks;
 import com.nkaralus.airship.registry.ModEntities;
 import com.nkaralus.airship.ship.ShipAssemblyCore;
@@ -68,6 +69,9 @@ public class AirshipEntity extends Entity {
     private static final EntityDataAccessor<Float> DATA_ROLL =
             SynchedEntityData.defineId(AirshipEntity.class, EntityDataSerializers.FLOAT);
     private static final EntityDataAccessor<Boolean> DATA_CRUISE =
+            SynchedEntityData.defineId(AirshipEntity.class, EntityDataSerializers.BOOLEAN);
+    /** Level Altitude Hold (default ON): with no climb order the ship stops climbing and keeps its exact height. OFF: it coasts on its vertical momentum. */
+    private static final EntityDataAccessor<Boolean> DATA_LEVEL_HOLD =
             SynchedEntityData.defineId(AirshipEntity.class, EntityDataSerializers.BOOLEAN);
 
     public record VoxelEntry(int dx, int dy, int dz, BlockState state) {}
@@ -191,6 +195,7 @@ public class AirshipEntity extends Entity {
         builder.define(DATA_PITCH, 0.0f);
         builder.define(DATA_ROLL, 0.0f);
         builder.define(DATA_CRUISE, false);
+        builder.define(DATA_LEVEL_HOLD, true);
     }
 
     @Override
@@ -307,6 +312,10 @@ public class AirshipEntity extends Entity {
         return entityData.get(DATA_CRUISE);
     }
 
+    public boolean isLevelHold() {
+        return entityData.get(DATA_LEVEL_HOLD);
+    }
+
     @Override
     protected AABB makeBoundingBox() {
         Grid g = grid;
@@ -361,6 +370,15 @@ public class AirshipEntity extends Entity {
     @Override
     public boolean isControlledByLocalInstance() {
         return !level().isClientSide;
+    }
+
+    /**
+     * Without this a rider can never pick the vehicle they sit on (ProjectileUtil skips the rider's own vehicle unless canRiderInteract is true), so
+     * right-clicking the Helm or the hull from a seat did nothing at all.
+     */
+    @Override
+    public boolean canRiderInteract() {
+        return true;
     }
 
     // ------------------------------------------------------------------------------------------------ riders and seats
@@ -441,6 +459,7 @@ public class AirshipEntity extends Entity {
 
     @Override
     protected void removePassenger(Entity passenger) {
+        dismountSpots.put(passenger.getUUID(), dismountSpotLocal(passenger));   // vanilla asks for the landing spot AFTER this: the seat is gone by then
         super.removePassenger(passenger);
         seats.remove(passenger.getUUID());
         if (!level().isClientSide) {
@@ -465,18 +484,46 @@ public class AirshipEntity extends Entity {
         this.lastTurnTick = tickCount;
     }
 
+    /** Lets any rider off (Exit Helm, /airship dismount); {@link #getDismountLocationForPassenger} puts them on the deck. */
     public void dismountPilot(Player pilot) {
         dismountAllowed = true;
         try {
             pilot.stopRiding();
-            // Place safely on deck right behind the Helm (+Z in hull-local space)
-            double yawRad = Math.toRadians(getYRot());
-            double backX = -Math.sin(yawRad) * 1.2;
-            double backZ = Math.cos(yawRad) * 1.2;
-            pilot.teleportTo(getX() + backX, getY() + 1.1, getZ() + backZ);
         } finally {
             dismountAllowed = false;
         }
+    }
+
+    /** One block behind the Helm: the open deck cell the pilot's seat sits on (hull-local), a hair above the planks. */
+    private static final Vec3 DISMOUNT_SPOT = new Vec3(0.0, 0.05, 1.0);
+
+    /**
+     * Where a rider lands when they leave, whoever asks (Left Shift, Exit Helm, /airship dismount, docking): the pilot one block behind the Helm, a crew
+     * passenger just above their own seat, always rotated with the hull. Vanilla would put them on top of the 2 x 2 bounding box.
+     */
+    @Override
+    public Vec3 getDismountLocationForPassenger(LivingEntity passenger) {
+        Vec3 local = dismountSpots.remove(passenger.getUUID());
+        if (local == null) {
+            local = dismountSpotLocal(passenger);
+        }
+        double a = Math.toRadians(getYRot());
+        double cos = Math.cos(a);
+        double sin = Math.sin(a);
+        return position().add(local.x * cos - local.z * sin, local.y, local.x * sin + local.z * cos);
+    }
+
+    /** Hull-local landing spot for a rider who is leaving: see {@link #getDismountLocationForPassenger}. */
+    private Vec3 dismountSpotLocal(Entity passenger) {
+        return isPilot(passenger) ? DISMOUNT_SPOT : seatOf(passenger).add(0.0, 0.6, 0.0);
+    }
+
+    /** Landing spots recorded when a rider is removed, handed out (once) by getDismountLocationForPassenger. */
+    private final Map<UUID, Vec3> dismountSpots = new ConcurrentHashMap<>();
+
+    /** True while a climb / descend order is fresh (the pilot is holding the descend key). */
+    public boolean isDescending() {
+        return tickCount - lastVerticalTick <= ORDER_FRESH_TICKS && verticalInput < 0;
     }
 
     /** True while the ship itself is letting a rider go (leave-helm order, docking); a player's own Sneak must not dismount a pilot mid-flight. */
@@ -535,15 +582,16 @@ public class AirshipEntity extends Entity {
                 if (tickCount - lastVerticalTick <= ORDER_FRESH_TICKS) {
                     climb = verticalInput;
                 }
-                if (pilot.isShiftKeyDown()) {
-                    climb = -1;                                        // Sneak descends (the dismount is vetoed, see ShipEvents)
-                }
             }
             // Level altitude hold: no climb order means the climb rate eases to exactly zero and the ship keeps that height, with or without a pilot.
             double wanted = climb * tier.climbBlocksPerTick();
-            vy += (wanted - vy) * ShipTuning.VERTICAL_RESPONSE;
-            if (climb == 0 && Math.abs(vy) < ShipTuning.VERTICAL_SETTLE) {
-                vy = 0.0;
+            if (climb == 0 && !isLevelHold()) {
+                vy *= ShipTuning.DRAG;                                 // hold OFF: no braking, the ship coasts on its vertical momentum
+            } else {
+                vy += (wanted - vy) * ShipTuning.VERTICAL_RESPONSE;
+                if (climb == 0 && Math.abs(vy) < ShipTuning.VERTICAL_SETTLE) {
+                    vy = 0.0;
+                }
             }
             if (pilot == null) {
                 vx *= 0.9;                                             // unattended, the ship brakes to a halt
@@ -765,6 +813,14 @@ public class AirshipEntity extends Entity {
                 verticalInput = 0;
                 lastVerticalTick = tickCount;
                 entityData.set(DATA_CRUISE, false);
+                entityData.set(DATA_LEVEL_HOLD, true);
+                return true;
+            }
+            case TOGGLE_LEVEL_HOLD -> {
+                if (!pilot) {
+                    return false;
+                }
+                entityData.set(DATA_LEVEL_HOLD, !isLevelHold());
                 return true;
             }
             case TOGGLE_CRUISE -> {
@@ -1032,7 +1088,9 @@ public class AirshipEntity extends Entity {
             return InteractionResult.sidedSuccess(level().isClientSide);
         }
         if (voxel.state().is(ModBlocks.HELM.get()) && (getPilot() == null || isPilot(player))) {
-            if (!level().isClientSide) {
+            if (level().isClientSide) {
+                ClientHooks.openHelmScreen();                  // standing on the deck or seated at the wheel: right-click the Helm = the Helm menu
+            } else {
                 boardAsPilot(player);
             }
             return InteractionResult.sidedSuccess(level().isClientSide);
@@ -1092,11 +1150,13 @@ public class AirshipEntity extends Entity {
             entityData.set(DATA_SHIP_GRID, tag.getCompound("ShipGrid"));
         }
         entityData.set(DATA_CRUISE, tag.getBoolean("Cruise"));
+        entityData.set(DATA_LEVEL_HOLD, !tag.contains("LevelHold") || tag.getBoolean("LevelHold"));
     }
 
     @Override
     protected void addAdditionalSaveData(CompoundTag tag) {
         tag.put("ShipGrid", entityData.get(DATA_SHIP_GRID));
         tag.putBoolean("Cruise", isCruising());
+        tag.putBoolean("LevelHold", isLevelHold());
     }
 }

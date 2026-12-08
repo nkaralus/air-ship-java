@@ -944,4 +944,211 @@ public class AirshipGameTests {
         }
         helper.succeed();
     }
+
+    // ------------------------------------------------------------------------------------------------ the Helm in a real client: leaving it and flying it
+
+    /**
+     * The helm tests below drive the ship the way a REAL client does. A real client's zza / xxa stay 0 while the chase camera is on (vanilla's
+     * LocalPlayer only copies W/A/S/D while the player is the camera entity), so the pilot's keys arrive as orders and nothing else.
+     */
+    private static Rig seatedPilotWithDeadZzaXxa(GameTestHelper helper, Direction heading) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 40, heading);
+        AirshipEntity ship = activateHelm(helper, rig);
+        helper.assertTrue(ship.getPilot() == rig.player(), "the activating player is not the pilot");
+        rig.player().zza = 0.0f;
+        rig.player().xxa = 0.0f;
+        return rig;
+    }
+
+    private static AirshipEntity theShip(GameTestHelper helper) {
+        List<AirshipEntity> ships = helper.getLevel().getEntitiesOfClass(AirshipEntity.class, helper.getBounds());
+        helper.assertTrue(ships.size() == 1, "expected exactly one ship, found " + ships.size());
+        return ships.get(0);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void leftShiftLeavesTheHelmOntoTheDeckOneBlockBehindIt(GameTestHelper helper) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, Direction.NORTH);
+        AirshipEntity ship = theShip(helper);
+        Player pilot = rig.player();
+        ship.setYRot(90.0f);                                               // the landing spot turns with the hull
+        pilot.setShiftKeyDown(true);                                       // what the server sets from the client's input packet
+        pilot.rideTick();                                                  // vanilla: a riding player who wants to stop riding stops
+        helper.assertTrue(!pilot.isPassenger() && pilot.getVehicle() == null, "Left Shift did not let the pilot out of the seat");
+        helper.assertTrue(ship.getPilot() == null && ship.isAlive(), "the ship still has a pilot, or it was removed");
+        Vec3 deck = localToWorld(ship, 0.0, 0.05, 1.0);                    // one block behind the Helm (the Helm is at the hull origin, the stern is +Z)
+        helper.assertTrue(pilot.position().distanceTo(deck) < 0.2, "the pilot landed at " + pilot.position() + ", not on the deck at " + deck);
+        helper.succeed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void holdingDescendProtectsThePilotFromAStrayShift(GameTestHelper helper) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, Direction.NORTH);
+        AirshipEntity ship = theShip(helper);
+        Player pilot = rig.player();
+        helper.assertTrue(order(pilot, ShipCommand.DESCEND), "the pilot could not order a descent");
+        pilot.setShiftKeyDown(true);
+        pilot.rideTick();
+        helper.assertTrue(pilot.getVehicle() == ship, "Shift with the descend key held threw the pilot out of the seat");
+        helper.startSequence()
+                .thenExecuteAfter(5, () -> {                               // the descend order has gone stale: Shift works again
+                    pilot.setShiftKeyDown(true);
+                    pilot.rideTick();
+                    helper.assertTrue(pilot.getVehicle() == null, "Shift still could not leave the Helm after the descend key was released");
+                })
+                .thenSucceed();
+    }
+
+    /** The level ticks a ship's passengers (rideTick), so a held Shift leaves the Helm by itself within a tick, and it never moves the ship. */
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void aHeldShiftLeavesByItselfAndNeverDescendsTheShip(GameTestHelper helper) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, Direction.NORTH);
+        AirshipEntity ship = theShip(helper);
+        double y = ship.getY();
+        rig.player().setShiftKeyDown(true);                                // what the client's input packet sets on the server
+        helper.startSequence()
+                .thenExecuteAfter(3, () -> {
+                    helper.assertTrue(rig.player().getVehicle() == null, "a held Left Shift did not let the pilot out of the seat");
+                    helper.assertTrue(Math.abs(ship.getY() - y) < 1.0e-9, "Shift moved the ship " + (ship.getY() - y) + " blocks: it must not descend any more");
+                })
+                .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void exitHelmOrderAndAirshipDismountCommandLandOnTheDeck(GameTestHelper helper) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, Direction.NORTH);
+        AirshipEntity ship = theShip(helper);
+        Player pilot = rig.player();
+        helper.assertTrue(order(pilot, ShipCommand.LEAVE_HELM), "Exit Helm did nothing");
+        helper.assertTrue(!pilot.isPassenger(), "Exit Helm left the pilot in the seat");
+        helper.assertTrue(pilot.position().distanceTo(localToWorld(ship, 0.0, 0.05, 1.0)) < 0.2, "Exit Helm landed at " + pilot.position());
+
+        var dispatcher = helper.getLevel().getServer().getCommands().getDispatcher();
+        var source = pilot.createCommandSourceStack().withPermission(0);
+        try {
+            helper.assertTrue(dispatcher.execute("airship dismount", source) == 0, "/airship dismount worked while not aboard");
+            ship.boardAsPilot(pilot);
+            helper.assertTrue(pilot.getVehicle() == ship, "could not re-board");
+            helper.assertTrue(dispatcher.execute("airship dismount", source) == 1, "/airship dismount failed for a seated pilot");
+        } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+            throw new IllegalStateException("/airship dismount did not parse: " + e.getMessage(), e);
+        }
+        helper.assertTrue(!pilot.isPassenger(), "/airship dismount left the pilot in the seat");
+        helper.succeed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void crewPassengerLeavesAboveTheirOwnSeatNotOnTopOfTheShip(GameTestHelper helper) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, Direction.NORTH);
+        AirshipEntity ship = theShip(helper);
+        Player guest = helper.makeMockPlayer(GameType.SURVIVAL);
+        ship.seatPassenger(guest, new Vec3(2.0, 0.4, 1.0));
+        helper.assertTrue(guest.getVehicle() == ship && !ship.isPilot(guest), "the guest is not a passenger");
+        guest.setShiftKeyDown(true);
+        guest.rideTick();
+        helper.assertTrue(guest.getVehicle() == null, "a crew passenger could not leave with Shift");
+        helper.assertTrue(guest.position().distanceTo(localToWorld(ship, 2.0, 1.0, 1.0)) < 0.2, "the passenger landed at " + guest.position());
+        helper.assertTrue(rig.player().getVehicle() == ship, "the pilot was dragged out too");
+        helper.succeed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void aSeatedPilotCanClickTheShipAndTheHelm(GameTestHelper helper) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, Direction.NORTH);
+        AirshipEntity ship = theShip(helper);
+        Player pilot = rig.player();
+        helper.assertTrue(ship.canRiderInteract(), "a rider cannot pick the ship they sit on: right-click from the seat reaches nothing");
+        lookAt(pilot, localToWorld(ship, 0.0, 0.5, 0.0));                  // at the wheel, looking down at the Helm
+        var looked = ship.voxelLookedAt(pilot);
+        helper.assertTrue(looked != null && looked.state().is(ModBlocks.HELM.get()), "the seated pilot's ray did not find the Helm: " + looked);
+        helper.assertTrue(ship.interactAt(pilot, Vec3.ZERO, InteractionHand.MAIN_HAND).consumesAction(), "right-clicking the Helm from the seat did nothing");
+        helper.assertTrue(pilot.getVehicle() == ship && ship.isPilot(pilot), "right-clicking the Helm threw the pilot out");
+        helper.succeed();
+    }
+
+    /** W / S through the order path only (zza stays 0): the ship moves along its facing, S slower and the other way. */
+    private static void wAndSMoveTheShipAlongItsFacing(GameTestHelper helper, Direction heading) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, heading);
+        AirshipEntity ship = theShip(helper);
+        Player pilot = rig.player();
+        Vec3 start = ship.position();
+        double dirX = heading.getStepX();
+        double dirZ = heading.getStepZ();
+        helper.startSequence()
+                .thenExecuteFor(20, () -> helper.assertTrue(order(pilot, ShipCommand.FORWARD), "W was not accepted from the pilot"))
+                .thenExecute(() -> {
+                    Vec3 d = ship.position().subtract(start);
+                    double along = d.x * dirX + d.z * dirZ;
+                    double across = Math.abs(d.x * dirZ - d.z * dirX);
+                    helper.assertTrue(pilot.zza == 0.0f, "zza was not 0: this would not model a real client");
+                    helper.assertTrue(along > 3.0, "W moved the ship only " + along + " blocks along its facing (" + heading + ")");
+                    helper.assertTrue(across < 0.05, "W moved the ship sideways by " + across);
+                })
+                .thenWaitUntil(() -> helper.assertTrue(ship.getDeltaMovement().horizontalDistance() < 0.02, "the ship has not slowed down yet"))
+                .thenExecute(() -> ship.setPos(start))
+                .thenExecuteFor(20, () -> helper.assertTrue(order(pilot, ShipCommand.REVERSE), "S was not accepted from the pilot"))
+                .thenExecute(() -> {
+                    Vec3 d = ship.position().subtract(start);
+                    double along = d.x * dirX + d.z * dirZ;
+                    helper.assertTrue(along < -0.5, "S moved the ship " + along + " along its facing, expected backwards");
+                })
+                .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 400)
+    public static void wAndSMoveTheNorthFacingShipAlongItsFacing(GameTestHelper helper) {
+        wAndSMoveTheShipAlongItsFacing(helper, Direction.NORTH);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 400)
+    public static void wAndSMoveTheEastFacingShipAlongItsFacing(GameTestHelper helper) {
+        wAndSMoveTheShipAlongItsFacing(helper, Direction.EAST);
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void aAndDTurnTheShipThroughOrdersAlone(GameTestHelper helper) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, Direction.NORTH);
+        AirshipEntity ship = theShip(helper);
+        Player pilot = rig.player();
+        float rate = ShipTuning.Tier.FIGHTER.turnDegreesPerTick();
+        float[] yaw = {ship.getYRot()};
+        helper.startSequence()
+                .thenExecuteFor(10, () -> helper.assertTrue(order(pilot, ShipCommand.TURN_LEFT), "A was not accepted from the pilot"))
+                .thenExecute(() -> {
+                    float turned = ship.getYRot() - yaw[0];
+                    helper.assertTrue(pilot.xxa == 0.0f, "xxa was not 0: this would not model a real client");
+                    helper.assertTrue(turned != 0.0f && turned < 0.0f, "A did not turn the ship left (yaw change " + turned + ")");
+                    helper.assertTrue(Math.abs(turned + 10 * rate) < 2.5f * rate, "A turned " + turned + " degrees in 10 ticks, expected about " + (-10 * rate));
+                    yaw[0] = ship.getYRot();
+                })
+                .thenExecuteFor(10, () -> helper.assertTrue(order(pilot, ShipCommand.TURN_RIGHT), "D was not accepted from the pilot"))
+                .thenExecute(() -> {
+                    float turned = ship.getYRot() - yaw[0];
+                    helper.assertTrue(turned != 0.0f && turned > 0.0f, "D did not turn the ship right (yaw change " + turned + ")");
+                })
+                .thenSucceed();
+    }
+
+    @GameTest(template = EMPTY, timeoutTicks = 200)
+    public static void levelAltitudeHoldOffLetsTheShipCoastAndOnStopsItExactly(GameTestHelper helper) {
+        Rig rig = seatedPilotWithDeadZzaXxa(helper, Direction.NORTH);
+        AirshipEntity ship = theShip(helper);
+        Player pilot = rig.player();
+        helper.assertTrue(ship.isLevelHold(), "a new ship must start with Level Altitude Hold ON");
+        helper.assertTrue(!order(helper.makeMockPlayer(GameType.SURVIVAL), ShipCommand.TOGGLE_LEVEL_HOLD), "a bystander toggled the hold");
+        helper.assertTrue(order(pilot, ShipCommand.TOGGLE_LEVEL_HOLD) && !ship.isLevelHold(), "the pilot could not switch Level Altitude Hold OFF");
+        double[] y = {0.0};
+        helper.startSequence()
+                .thenExecuteFor(10, () -> order(pilot, ShipCommand.ASCEND))
+                .thenExecuteAfter(4, () -> {                               // keys released: with the hold OFF the ship is still rising
+                    helper.assertTrue(ship.getDeltaMovement().y > 0.01, "with the hold OFF the ship stopped dead: " + ship.getDeltaMovement().y);
+                    helper.assertTrue(order(pilot, ShipCommand.TOGGLE_LEVEL_HOLD) && ship.isLevelHold(), "could not switch the hold back ON");
+                })
+                .thenExecuteAfter(14, () -> {
+                    helper.assertTrue(ship.getDeltaMovement().y == 0.0, "with the hold ON again the ship is still moving vertically: " + ship.getDeltaMovement().y);
+                    y[0] = ship.getY();
+                })
+                .thenExecuteAfter(10, () -> helper.assertTrue(ship.getY() == y[0], "the ship drifted after the hold came back on"))
+                .thenSucceed();
+    }
 }

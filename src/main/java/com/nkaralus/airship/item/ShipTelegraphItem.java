@@ -9,7 +9,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 
-/** The Ship Telegraph (an item, as in the Bedrock add-on): use it aboard a flying ship to open the Flight Controls screen. */
+/** The Ship Telegraph (an item, as in the Bedrock add-on): use it aboard a flying ship to open the Airship Helm menu. */
 public class ShipTelegraphItem extends Item {
     public ShipTelegraphItem(Properties properties) {
         super(properties);
@@ -20,7 +20,7 @@ public class ShipTelegraphItem extends Item {
         ItemStack stack = player.getItemInHand(hand);
         if (player.getVehicle() instanceof AirshipEntity) {
             if (level.isClientSide) {
-                ClientHooks.openFlightControls();
+                ClientHooks.openHelmScreen();
             }
             return InteractionResultHolder.sidedSuccess(stack, level.isClientSide);
         }
