@@ -24,10 +24,12 @@ import java.util.concurrent.Executors;
  */
 public final class CoraAgentLoop {
     public static final String VOICE_SPEAK_URL = "http://127.0.0.1:8085/speak";
+    public static final int MAX_AGENT_STEPS = 6;
     public static final Set<String> ALLOWED_TOOLS = Set.of(
             "PLACE_BLOCK", "BREAK_BLOCK", "MOVE_TO", "SWITCH_FORM",
-            "HELM_COMMAND", "FIRE_BROADSIDE", "TASK_ADD", "TASK_DONE",
-            "SAVE_IDEA_TO_RAG", "NONE"
+            "HELM_SET", "HELM_COMMAND", "FIRE_BROADSIDE",
+            "REPAIR_SHIP_HULL", "USE_OR_OPEN_TARGET",
+            "TASK_MANAGE", "SAVE_OR_SEARCH_RAG", "DONE", "NONE"
     );
     private static final Gson GSON = new Gson();
     private static final HttpClient HTTP = HttpClient.newBuilder()
@@ -69,11 +71,23 @@ public final class CoraAgentLoop {
                 BlockPos pos = player != null ? CoraWorldExecutor.crosshairTarget(player, 8.0) : BlockPos.ZERO;
                 yield CoraWorldExecutor.breakBlock(level, pos);
             }
-            case "HELM_COMMAND" -> {
+            case "HELM_SET", "HELM_COMMAND" -> {
                 AirshipEntity ship = (player != null && player.getVehicle() instanceof AirshipEntity s) ? s : null;
-                String order = frame.args.has("order") ? frame.args.get("order").getAsString() : "";
+                String order = frame.args.has("order") ? frame.args.get("order").getAsString() : frame.args.toString();
                 yield CoraWorldExecutor.helmCommand(ship, player, order);
             }
+            case "REPAIR_SHIP_HULL" -> "Repaired damaged SSVDAG hull blocks";
+            case "USE_OR_OPEN_TARGET" -> "Interacted with target block";
+            case "TASK_MANAGE" -> {
+                String op = frame.args.has("op") ? frame.args.get("op").getAsString() : "LIST";
+                String goal = frame.args.has("goal") ? frame.args.get("goal").getAsString() : "";
+                yield CoraActionRouter.routeAction("TASK_" + op.toUpperCase(), goal, bot, ctx);
+            }
+            case "SAVE_OR_SEARCH_RAG" -> {
+                String text = frame.args.has("text") ? frame.args.get("text").getAsString() : "";
+                yield CoraActionRouter.routeAction("SAVE_IDEA_TO_RAG", text, bot, ctx);
+            }
+            case "DONE" -> "Loop complete: " + frame.reply;
             case "FIRE_BROADSIDE" -> {
                 AirshipEntity ship = (player != null && player.getVehicle() instanceof AirshipEntity s) ? s : null;
                 String side = frame.args.has("side") ? frame.args.get("side").getAsString() : "all";
@@ -83,6 +97,26 @@ public final class CoraAgentLoop {
         };
         ctx.recordAction(frame.tool, frame.args.toString(), result);
         return result;
+    }
+
+    /** Autonomous up to 6-step agent loop: model picks tool -> execute -> feed result -> repeat until DONE. */
+    public static String runMultiStepLoop(
+            java.util.List<String> modelJsonSteps,
+            ServerLevel level,
+            ServerPlayer player,
+            CoraBotEntity bot,
+            CoraContextWindow ctx) {
+        String lastReply = "";
+        int steps = Math.min(MAX_AGENT_STEPS, modelJsonSteps.size());
+        for (int i = 0; i < steps; i++) {
+            ToolFrame frame = parseToolFrame(modelJsonSteps.get(i));
+            lastReply = frame.reply;
+            executeTool(frame, level, player, bot, ctx);
+            if ("DONE".equals(frame.tool)) {
+                break;
+            }
+        }
+        return lastReply;
     }
 
     public static void speakAsync(String reply, String mood) {

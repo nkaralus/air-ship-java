@@ -118,6 +118,26 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
+    @GameTest(template = "empty")
+    public static void coraMultiStepAgentLoopAndPerceptionTest(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
+        var bot = new CoraBotEntity(CoraRegistry.CORA_BOT.get(), level);
+
+        String worldView = com.nkaralus.airship.cora.CoraPerceptionScanner.scanWorldView(null, ctx);
+        helper.assertTrue(worldView.contains("\"context\""), "Expected context in worldView JSON");
+
+        var steps = java.util.List.of(
+                "{\"thought\":\"set cruise\",\"mood\":\"FOCUSED_SCAN\",\"tool\":\"HELM_SET\",\"args\":{\"order\":\"cruise\"},\"reply\":\"Cruising\"}",
+                "{\"thought\":\"repair hull\",\"mood\":\"BUILDING_HYPED\",\"tool\":\"REPAIR_SHIP_HULL\",\"args\":{},\"reply\":\"Repaired\"}",
+                "{\"thought\":\"done\",\"mood\":\"PROUD\",\"tool\":\"DONE\",\"args\":{},\"reply\":\"All set, Captain.\"}"
+        );
+        String finalReply = com.nkaralus.airship.cora.CoraAgentLoop.runMultiStepLoop(steps, level, null, bot, ctx);
+        helper.assertTrue("All set, Captain.".equals(finalReply), "Expected DONE reply");
+        helper.assertTrue(ctx.recent_actions.size() == 3, "Expected 3 recorded actions");
+        helper.succeed();
+    }
+
     /**
      * One /cora tree on the live server: every subcommand present and usable by every player (a literal a player cannot use makes Brigadier
      * reject the whole line, so note checks the operator level inside instead of with requires()).
