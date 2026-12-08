@@ -94,7 +94,16 @@ public final class CoraServiceConfig {
         }
         String exe = brain.argv().get(0);
         String brainGguf = brain.argv().get(2);
-        String gguf = firstExisting(env.get("CORA_COWORKER_GGUF"));
+        String gemma = firstExisting(env.get("CORA_COWORKER_GGUF"), str(root, "workers", "eyes", "gguf_path"));
+        if (gemma != null && !gemma.equals(brainGguf)) {                      // the manifest's :8081 model (Gemma 4 E2B): planner and teacher, no system role (the loop folds it)
+            List<String> argv = new ArrayList<>(List.of(exe, "-m", gemma, "--alias", "gemma-coworker", "--port", String.valueOf(COWORKER_PORT), "--no-mmap", "-c", "2048", "-ngl", "99"));
+            String mmproj = firstExisting(str(root, "workers", "eyes", "mmproj_path"));
+            if (mmproj != null) {
+                argv.addAll(List.of("--mmproj", mmproj));                       // with the vision projector Gemma can also read screenshots
+            }
+            return new Service("coworker", COWORKER_PORT, argv, log, null);
+        }
+        String gguf = null;
         if (gguf == null) {
             gguf = scanDisk(root, QWEN_3B, brainGguf);
         }

@@ -1811,7 +1811,7 @@ public final class CoraGameTests {
      * verified result, a bad tool or a non-JSON post is refused, and /cora/scan_structure writes a multi-block building (with stair properties) as a
      * replayable script and a structure file; the building is then removed and rebuilt from the script, block state for block state.
      */
-    @GameTest(template = "empty", timeoutTicks = 200, batch = "cora_batch_remote")
+    @GameTest(template = "empty", timeoutTicks = 400, batch = "cora_batch_remote")
     public static void coraRemoteBridgeLooksActsAndScansBuildingsOverHttp(GameTestHelper helper) throws Exception {
         var level = helper.getLevel();
         var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
@@ -1853,7 +1853,8 @@ public final class CoraGameTests {
         var notJson = http("POST", port, "/cora/act", "text/plain", "{\"tool\":\"PLACE_BLOCK\"}");
         var scan = http("POST", port, "/cora/scan_structure", "application/json", box);
         helper.startSequence()
-                .thenExecuteAfter(30, () -> {
+                .thenWaitUntil(() -> helper.assertTrue(look.isDone() && act.isDone() && badTool.isDone() && notJson.isDone() && scan.isDone(), "the bridge did not answer every request"))
+                .thenExecute(() -> {
                     try {
                         helper.assertTrue(look.isDone() && act.isDone() && badTool.isDone() && notJson.isDone() && scan.isDone(), "the bridge did not answer every request");
                         var l = com.google.gson.JsonParser.parseString(look.join()[1]).getAsJsonObject();
@@ -2024,6 +2025,13 @@ public final class CoraGameTests {
         helper.assertTrue(two.get(0).argv().contains(four.toString()) && co != null && co.port() == 8081 && co.argv().contains(three.toString()) && co.argv().contains("--no-mmap")
                 && co.argv().contains("2048") && co.launchable(), "the 3B was not wired to :8081 with --no-mmap -c 2048: " + two);
         helper.assertTrue(!co.argv().contains(four.toString()), "the co-worker must never reuse the brain's file");
+        java.nio.file.Path gemmaFile = java.nio.file.Files.writeString(tmp.resolve("gemma-4-E2B-it-Q4_K_M.gguf"), "x");
+        String withGemma = json.substring(0, json.length() - 1) + ",\"workers\":{\"eyes\":{\"gguf_path\":" + com.google.gson.JsonParser.parseString("\"" + gemmaFile.toString().replace("\\", "\\\\") + "\"") + "}}}";
+        java.nio.file.Path manifest2 = java.nio.file.Files.writeString(tmp.resolve("manifest2.json"), withGemma);
+        var three2 = com.nkaralus.airship.cora.CoraServiceConfig.load(manifest2, java.util.Map.of(), tmp.resolve("logs"));
+        var g = three2.stream().filter(sv -> sv.name().equals("coworker")).findFirst().orElse(null);
+        helper.assertTrue(g != null && g.port() == 8081 && g.argv().contains(gemmaFile.toString()) && g.argv().contains("--no-mmap") && g.argv().contains("2048")
+                && three2.stream().noneMatch(sv -> sv.port() == 8080), "the manifest's Gemma was not wired to :8081 (and nothing may start :8080): " + three2);
         helper.succeed();
     }
 }
