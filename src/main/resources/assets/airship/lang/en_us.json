@@ -39,5 +39,7 @@
   "entity.airship.cora_bot": "Cora",
   "entity.airship.cora_hologram": "Cora (Hologram)",
   "block.airship.forge_holo_emitter": "Forge Holo Emitter",
-  "item.airship.cora_drone": "Cora Drone Core"
+  "item.airship.cora_drone": "Cora Drone Core",
+  "key.airship.cora_ptt": "Cora Push-to-Talk",
+  "key.airship.cora_ptt_mouse": "Cora Push-to-Talk (Mouse)"
 }

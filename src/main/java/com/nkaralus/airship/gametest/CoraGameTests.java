@@ -96,7 +96,10 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
-    /** One /cora tree on the live server: every subcommand present, chat open to every player, status / note for operators only. */
+    /**
+     * One /cora tree on the live server: every subcommand present and usable by every player (a literal a player cannot use makes Brigadier
+     * reject the whole line, so note checks the operator level inside instead of with requires()).
+     */
     @GameTest(template = "empty")
     public static void coraCommandTreeIsRegisteredOnceWithEverySubcommand(GameTestHelper helper) {
         var dispatcher = helper.getLevel().getServer().getCommands().getDispatcher();
@@ -111,7 +114,8 @@ public final class CoraGameTests {
         helper.assertTrue(cora.canUse(player), "a normal player cannot use /cora");
         helper.assertTrue(cora.getChild("spawn").canUse(player) && cora.getChild("dock").canUse(player) && cora.getChild("follow").canUse(player), "spawn / dock / follow must be open to every player");
         helper.assertTrue(cora.getChild("idea").canUse(player) && cora.getChild("voice").canUse(player) && cora.getChild("msg").canUse(player), "chat / idea / voice must be open to every player");
-        helper.assertTrue(!cora.getChild("status").canUse(player) && !cora.getChild("note").canUse(player), "status / note must stay operator-only");
+        helper.assertTrue(cora.getChild("status").canUse(player) && cora.getChild("note").canUse(player), "status / note must parse for every player");
+        helper.assertTrue(cora.getCommand() != null, "bare /cora has no handler (Brigadier answers 'Unknown or incomplete command')");
         var op = helper.getLevel().getServer().createCommandSourceStack();
         helper.assertTrue(cora.getChild("status").canUse(op) && cora.getChild("note").canUse(op), "an operator cannot use status / note");
         helper.succeed();
@@ -229,5 +233,153 @@ public final class CoraGameTests {
                     helper.assertTrue(player.getUUID().equals(drones(helper).get(0).getOwnerId()), "the drone lost its owner when the emitter broke");
                 })
                 .thenSucceed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ the /cora chat pipeline
+
+    /** Collects every line a command sends. */
+    private static final class Capture implements net.minecraft.commands.CommandSource {
+        final List<String> lines = new java.util.ArrayList<>();
+        @Override public void sendSystemMessage(net.minecraft.network.chat.Component c) { lines.add(c.getString()); }
+        @Override public boolean acceptsSuccess() { return true; }
+        @Override public boolean acceptsFailure() { return true; }
+        @Override public boolean shouldInformAdmins() { return false; }
+        boolean has(String part) { return lines.stream().anyMatch(l -> l.contains(part)); }
+    }
+
+    private static String completion(String content) {
+        com.google.gson.JsonObject msg = new com.google.gson.JsonObject();
+        msg.addProperty("role", "assistant");
+        msg.addProperty("content", content);
+        com.google.gson.JsonObject choice = new com.google.gson.JsonObject();
+        choice.add("message", msg);
+        com.google.gson.JsonArray choices = new com.google.gson.JsonArray();
+        choices.add(choice);
+        com.google.gson.JsonObject root = new com.google.gson.JsonObject();
+        root.add("choices", choices);
+        return root.toString();
+    }
+
+    /**
+     * Through the real command dispatcher with a fake brain: {@code /cora build a mast} goes to the brain with the context window and its messy
+     * reply (a think block, a code fence, single quotes, a trailing comma, a free-form mood, a spaced action and an object payload) is cleaned
+     * up, routed (TASK_ADD) and recorded; {@code /cora status} and bare {@code /cora} answer without the brain; phrases that start with a command
+     * word are chat; a non-operator's {@code /cora note} is chat; an unknown action is NONE; an offline brain and a loading brain (HTTP 503)
+     * produce named, friendly lines. No line is ever a raw error.
+     */
+    @GameTest(template = "empty", timeoutTicks = 60)
+    public static void coraChatPipelineSurvivesMalformedModelJsonAndOfflineBrain(GameTestHelper helper) {
+        var ctxWindow = new com.nkaralus.airship.cora.CoraContextWindow();
+        CoraMuleBridge.setContextForTest(ctxWindow);
+        List<String> sent = new java.util.ArrayList<>();
+        String[] next = {""};
+        int[] status = {200};
+        boolean[] offline = {false};
+        CoraMuleBridge.setBrainForTest(request -> {
+            sent.add(request);
+            if (offline[0]) {
+                return java.util.concurrent.CompletableFuture.failedFuture(new java.net.ConnectException("Connection refused"));
+            }
+            return java.util.concurrent.CompletableFuture.completedFuture(new CoraMuleBridge.BrainResponse(status[0], completion(next[0])));
+        });
+        Player player = helper.makeMockPlayer(GameType.SURVIVAL);
+        var server = helper.getLevel().getServer();
+        java.util.function.Function<Capture, CommandSourceStack> source = cap -> new CommandSourceStack(cap, Vec3.ZERO, net.minecraft.world.phys.Vec2.ZERO,
+                helper.getLevel(), 0, "tester", net.minecraft.network.chat.Component.literal("tester"), server, player);
+
+        Capture build = new Capture();
+        next[0] = "<think>The captain wants a mast. Use TASK_ADD.</think>\n```json\n{'mood': ' a bit worried', 'reply': 'Raising the mast now.', "
+                + "'action_op': ' task add ', 'payload': {'goal': 'mast'},}\n```";
+        helper.assertTrue(run(helper, source.apply(build), "cora build a mast") == 1, "/cora build a mast did not run");
+
+        Capture junk = new Capture();
+        Capture prose = new Capture();
+        Capture follow = new Capture();
+        Capture status_ = new Capture();
+        Capture bare = new Capture();
+        Capture note = new Capture();
+        Capture down = new Capture();
+        Capture loading = new Capture();
+        helper.startSequence()
+                .thenExecuteAfter(2, () -> {
+                    helper.assertTrue(sent.size() == 1 && sent.get(0).contains("build a mast") && sent.get(0).contains("active_tasks"),
+                            "the brain request lacks the line or the context window");
+                    helper.assertTrue(build.has("[Cora] Raising the mast now."), "reply not shown cleanly: " + build.lines);
+                    helper.assertTrue(build.has("(Added task T1)"), "the spaced 'task add' action was not routed: " + build.lines);
+                    helper.assertTrue(build.lines.stream().noneMatch(l -> l.contains("think") || l.contains("```") || l.contains("{")), "raw model text leaked: " + build.lines);
+                    helper.assertTrue(ctxWindow.active_tasks.size() == 1 && ctxWindow.active_tasks.get(0).goal.contains("mast"), "task not recorded");
+                    helper.assertTrue(ctxWindow.rolling_turns.size() == 1 && ctxWindow.rolling_turns.get(0).user.equals("build a mast"), "turn not recorded");
+                    helper.assertTrue(CoraMuleBridge.parseSlot(next[0]).mood().equals("ALERT_WARNING"), "'a bit worried' did not map to ALERT_WARNING");
+
+                    next[0] = "{\"mood\": \"zesty\", \"reply\": \"Sure.\", \"action_op\": \"fly to the moon\"}";
+                    run(helper, source.apply(junk), "cora take us to the moon");
+                })
+                .thenExecuteAfter(2, () -> {
+                    helper.assertTrue(junk.has("[Cora] Sure.") && junk.lines.stream().noneMatch(l -> l.contains("(")), "unknown action was not NONE: " + junk.lines);
+                    helper.assertTrue(CoraMuleBridge.parseSlot(next[0]).mood().equals("IDLE_SMILE"), "unknown mood 'zesty' was not IDLE_SMILE");
+                    next[0] = "Honestly the hull looks fine to me.";
+                    run(helper, source.apply(prose), "cora how is the hull");
+                })
+                .thenExecuteAfter(2, () -> {
+                    helper.assertTrue(prose.has("[Cora] Honestly the hull looks fine to me."), "prose fallback failed: " + prose.lines);
+                    int before = sent.size();
+                    next[0] = "{\"reply\": \"Right behind you.\"}";
+                    helper.assertTrue(run(helper, source.apply(follow), "cora follow me please") == 1, "/cora follow me please was a parse error");
+                    helper.assertTrue(sent.size() == before + 1 && sent.get(before).contains("follow me please"), "a phrase starting with 'follow' was not chat");
+                    helper.assertTrue(run(helper, source.apply(status_), "cora status") == 1 && sent.size() == before + 1, "/cora status went to the brain");
+                    helper.assertTrue(status_.has("[Cora]") && status_.has("Mood"), "/cora status said " + status_.lines);
+                    helper.assertTrue(run(helper, source.apply(bare), "cora") == 1 && bare.has("Talk to me with /cora"), "bare /cora said " + bare.lines);
+                    helper.assertTrue(run(helper, source.apply(note), "cora note the starboard cannon jams") == 1 && sent.size() == before + 2
+                            && sent.get(before + 1).contains("note the starboard cannon jams"), "a non-operator's /cora note was not chat");
+                    offline[0] = true;
+                    run(helper, source.apply(down), "cora are you there");
+                })
+                .thenExecuteAfter(2, () -> {
+                    helper.assertTrue(down.has("Brain offline at 127.0.0.1:8082") && down.has("not listening"), "offline brain line: " + down.lines);
+                    offline[0] = false;
+                    status[0] = 503;
+                    run(helper, source.apply(loading), "cora hello");
+                })
+                .thenExecuteAfter(2, () -> {
+                    helper.assertTrue(loading.has("Brain warming up on :8082"), "loading brain line: " + loading.lines);
+                    CoraMuleBridge.setBrainForTest(null);
+                    CoraMuleBridge.setContextForTest(null);
+                })
+                .thenSucceed();
+    }
+
+    /** The slot parser on its own: think blocks (closed or cut off), fences, empty answers, synonyms and closest-match moods, op normalization. */
+    @GameTest(template = "empty")
+    public static void coraSlotParserNormalizesEverything(GameTestHelper helper) {
+        var r = CoraMuleBridge.parseSlot("partial reasoning... </think>{\"reply\":\"Aye.\",\"mood\":\"Excited!\",\"action_op\":\"switch-form\",\"payload\":\"HOLOGRAM\"}");
+        helper.assertTrue(r.text().equals("Aye.") && r.mood().equals("BUILDING_HYPED") && r.actionOp().equals("SWITCH_FORM") && r.payload().equals("HOLOGRAM"), "parsed " + r);
+        helper.assertTrue(CoraMuleBridge.parseSlot("<think>only thinking</think>").text().contains("still thinking"), "empty answer fallback");
+        helper.assertTrue(CoraMuleBridge.parseSlot("{\"reply\": 42}").text().equals("42"), "numeric reply");
+        helper.assertTrue(com.nkaralus.airship.cora.CoraActionRouter.normalizeOp(null).equals("NONE")
+                && com.nkaralus.airship.cora.CoraActionRouter.normalizeOp("inspecting sensor arrays").equals("NONE")
+                && com.nkaralus.airship.cora.CoraActionRouter.normalizeOp(" Task-List ").equals("TASK_LIST"), "op normalization");
+        helper.assertTrue(com.nkaralus.airship.cora.CoraActionRouter.normalizeMood("deep in thought") == CoraStateMachine.Mood.FOCUSED_SCAN
+                && com.nkaralus.airship.cora.CoraActionRouter.normalizeMood("satisfied") == CoraStateMachine.Mood.PROUD
+                && com.nkaralus.airship.cora.CoraActionRouter.normalizeMood("") == CoraStateMachine.Mood.IDLE_SMILE, "mood closest-match");
+        var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
+        helper.assertTrue(com.nkaralus.airship.cora.CoraActionRouter.routeAction("INSPECT_SHIP", null, null, ctx).equals("Ship inspection queued"),
+                "a null drone made routeAction throw");
+        helper.succeed();
+    }
+
+    /** Push-to-Talk is held while EITHER binding is down: V and the mouse side button start and stop capture identically. */
+    @GameTest(template = "empty")
+    public static void pushToTalkIsHeldWhileEitherBindingIsDown(GameTestHelper helper) {
+        var ptt = new com.nkaralus.airship.cora.PushToTalk();
+        var E = com.nkaralus.airship.cora.PushToTalk.Edge.class;
+        helper.assertTrue(ptt.update(true, false) == com.nkaralus.airship.cora.PushToTalk.Edge.START, "V did not start");
+        helper.assertTrue(ptt.update(true, false) == com.nkaralus.airship.cora.PushToTalk.Edge.NONE && ptt.isHeld(), "holding V restarted");
+        helper.assertTrue(ptt.update(false, false) == com.nkaralus.airship.cora.PushToTalk.Edge.STOP, "releasing V did not stop");
+        helper.assertTrue(ptt.update(false, true) == com.nkaralus.airship.cora.PushToTalk.Edge.START, "the mouse button did not start");
+        helper.assertTrue(ptt.update(true, true) == com.nkaralus.airship.cora.PushToTalk.Edge.NONE, "pressing V while the mouse is held restarted");
+        helper.assertTrue(ptt.update(true, false) == com.nkaralus.airship.cora.PushToTalk.Edge.NONE && ptt.isHeld(), "releasing one of two bindings stopped");
+        helper.assertTrue(ptt.update(false, false) == com.nkaralus.airship.cora.PushToTalk.Edge.STOP && !ptt.isHeld(), "releasing both did not stop");
+        helper.assertTrue(E != null, "unreachable");
+        helper.succeed();
     }
 }

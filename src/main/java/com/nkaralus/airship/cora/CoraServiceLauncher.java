@@ -64,6 +64,8 @@ public final class CoraServiceLauncher {
     private final Duration pollInterval;
     private final List<Child> spawned = new CopyOnWriteArrayList<>();
     private final AtomicBoolean shutDown = new AtomicBoolean();
+    /** Services spawned and not yet answering /health (the brain takes ~10 s to load its model). */
+    private final java.util.Set<String> loading = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private volatile Map<String, Outcome> last = Map.of();
 
     public CoraServiceLauncher(Ops ops, Duration startTimeout, Duration pollInterval) {
@@ -94,6 +96,7 @@ public final class CoraServiceLauncher {
             try {
                 Child child = ops.spawn(s.argv(), s.log());
                 spawned.add(child);
+                loading.add(s.name());
                 starting.add(Map.entry(s, child));
             } catch (IOException | RuntimeException e) {
                 result.put(s.name(), new Outcome(s, State.FAILED, null, "could not start: " + e.getMessage()));
@@ -116,6 +119,7 @@ public final class CoraServiceLauncher {
                 }
             }
             result.put(s.name(), outcome);
+            loading.remove(s.name());
         }
         Map<String, Outcome> ordered = new LinkedHashMap<>();
         for (CoraServiceConfig.Service s : services) {
@@ -134,6 +138,11 @@ public final class CoraServiceLauncher {
             }
         }
         spawned.clear();
+    }
+
+    /** True while a service this launcher spawned is still loading (spawned, no /health yet). */
+    public boolean isStarting(String name) {
+        return loading.contains(name);
     }
 
     public List<Child> spawnedChildren() {

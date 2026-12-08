@@ -1,10 +1,14 @@
 package com.nkaralus.airship.cora;
 
+import net.minecraft.world.entity.player.Player;
+
+import javax.annotation.Nullable;
 import java.util.Locale;
 import java.util.Set;
 
 /**
- * Deterministic mood normalizer & action_op router for Cora's mule-protocol slot replies.
+ * Deterministic mood normalizer & action_op router for Cora's mule-protocol slot replies. Nothing here throws on model output: an unknown mood
+ * becomes the closest {@link CoraStateMachine.Mood} (IDLE_SMILE when nothing matches) and an unknown action becomes {@code NONE}.
  */
 public final class CoraActionRouter {
     public static final Set<String> ALLOWED_OPS = Set.of(
@@ -14,54 +18,88 @@ public final class CoraActionRouter {
 
     private CoraActionRouter() {}
 
+    /** Exact names and synonyms first, then the closest match by keyword ("a bit worried" -> ALERT_WARNING), else IDLE_SMILE. */
     public static CoraStateMachine.Mood normalizeMood(String rawMood) {
         if (rawMood == null || rawMood.isBlank()) return CoraStateMachine.Mood.IDLE_SMILE;
-        String m = rawMood.trim().toUpperCase(Locale.ROOT);
-        return switch (m) {
+        String m = rawMood.trim().toUpperCase(Locale.ROOT).replaceAll("[^A-Z]+", "_").replaceAll("^_|_$", "");
+        CoraStateMachine.Mood exact = switch (m) {
             case "CONCERNED", "ALERT", "WARNING", "ALERT_WARNING" -> CoraStateMachine.Mood.ALERT_WARNING;
             case "THINKING", "SCANNING", "FOCUSED", "FOCUSED_SCAN" -> CoraStateMachine.Mood.FOCUSED_SCAN;
             case "HAPPY", "SMILE", "IDLE", "IDLE_SMILE" -> CoraStateMachine.Mood.IDLE_SMILE;
             case "CURIOUS" -> CoraStateMachine.Mood.CURIOUS;
             case "BUILDING", "HYPED", "BUILDING_HYPED" -> CoraStateMachine.Mood.BUILDING_HYPED;
             case "PROUD" -> CoraStateMachine.Mood.PROUD;
-            default -> CoraStateMachine.Mood.IDLE_SMILE;
+            default -> null;
         };
+        if (exact != null) return exact;
+        if (containsAny(m, "WORR", "ANXI", "AFRAID", "SCARED", "NERV", "DANGER", "ALARM", "URGENT", "CONCERN", "UPSET", "ANGRY", "SAD")) {
+            return CoraStateMachine.Mood.ALERT_WARNING;
+        }
+        if (containsAny(m, "THINK", "THOUGHT", "PONDER", "ANALY", "CONCENTR", "SCAN", "FOCUS", "SERIOUS", "CALCUL", "CAREFUL")) return CoraStateMachine.Mood.FOCUSED_SCAN;
+        if (containsAny(m, "CURIO", "INTEREST", "WONDER", "INQUISIT", "PUZZL", "INTRIGU", "QUESTION")) return CoraStateMachine.Mood.CURIOUS;
+        if (containsAny(m, "EXCIT", "HYPE", "ENERG", "EAGER", "BUILD", "THRILL", "ENTHUS", "MOTIVAT")) return CoraStateMachine.Mood.BUILDING_HYPED;
+        if (containsAny(m, "PROUD", "ACCOMPL", "TRIUMPH", "SATISF", "CONFIDEN", "PLEASED")) return CoraStateMachine.Mood.PROUD;
+        return CoraStateMachine.Mood.IDLE_SMILE;
     }
 
-    public static String routeAction(
-            String actionOp,
-            String payload,
-            CoraBotEntity bot,
-            CoraContextWindow ctx) {
-        String op = (actionOp == null || !ALLOWED_OPS.contains(actionOp)) ? "NONE" : actionOp;
+    /** {@code " switch form"} -> {@code SWITCH_FORM}; anything not in {@link #ALLOWED_OPS} -> {@code NONE}. */
+    public static String normalizeOp(String rawOp) {
+        if (rawOp == null || rawOp.isBlank()) return "NONE";
+        String op = rawOp.trim().toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]+", "_").replaceAll("^_|_$", "");
+        return ALLOWED_OPS.contains(op) ? op : "NONE";
+    }
+
+    public static String routeAction(String actionOp, String payload, @Nullable CoraBotEntity bot, CoraContextWindow ctx) {
+        return routeAction(actionOp, payload, bot, ctx, null);
+    }
+
+    /**
+     * Runs one action. {@code bot} may be null (Cora is docked or asleep): mood-only actions then just record. With a {@code player},
+     * SWITCH_FORM really docks her on the nearest emitter or brings her back as the drone.
+     */
+    public static String routeAction(String actionOp, String payload, @Nullable CoraBotEntity bot, CoraContextWindow ctx, @Nullable Player player) {
+        String op = normalizeOp(actionOp);
+        String arg = payload == null ? "" : payload.strip();
         String result = switch (op) {
-            case "TASK_ADD" -> "Added task " + ctx.addTask(payload == null ? "Untitled" : payload);
-            case "TASK_DONE" -> ctx.completeTask(payload == null ? "" : payload)
-                    ? "Completed task " + payload
-                    : "Task not found: " + payload;
+            case "TASK_ADD" -> "Added task " + ctx.addTask(arg.isEmpty() ? "Untitled" : arg);
+            case "TASK_DONE" -> ctx.completeTask(arg)
+                    ? "Completed task " + arg
+                    : "Task not found: " + arg;
             case "TASK_LIST" -> "Open tasks: " + ctx.active_tasks.stream()
                     .filter(t -> !"DONE".equals(t.status)).count();
             case "SWITCH_FORM" -> {
-                if ("HOLOGRAM".equalsIgnoreCase(payload)) {
-                    bot.getState().onEvent("cora_dock");
-                    yield "Switched to HOLOGRAM";
+                boolean toHologram = arg.toUpperCase(Locale.ROOT).contains("HOLO") || arg.toUpperCase(Locale.ROOT).contains("DOCK");
+                if (player != null) {
+                    yield (toHologram ? CoraCompanions.dock(player) : CoraCompanions.follow(player)).message();
                 }
-                bot.getState().onEvent("cora_follow");
-                yield "Switched to DRONE";
+                if (bot != null) {
+                    bot.getState().onEvent(toHologram ? "cora_dock" : "cora_follow");
+                }
+                yield toHologram ? "Switched to HOLOGRAM" : "Switched to DRONE";
             }
             case "INSPECT_SHIP" -> {
-                bot.getState().onEvent("inspect_ship");
+                if (bot != null) bot.getState().onEvent("inspect_ship");
                 yield "Ship inspection queued";
             }
             case "RUN_BLUEPRINT" -> {
-                bot.getState().onEvent("run_blueprint");
+                if (bot != null) bot.getState().onEvent("run_blueprint");
                 yield "Blueprint execution queued";
             }
-            case "SAVE_IDEA_TO_RAG" -> "Saved idea to cora-mind";
+            case "SAVE_IDEA_TO_RAG" -> {
+                if (!arg.isEmpty()) CoraMuleBridge.saveIdea(arg);
+                yield "Saved idea to cora-mind";
+            }
             case "HELM_ASSIST" -> "Helm assist engaged";
             default -> "No action";
         };
-        ctx.recordAction(op, payload == null ? "" : payload, result);
+        ctx.recordAction(op, arg, result);
         return result;
+    }
+
+    private static boolean containsAny(String s, String... keys) {
+        for (String k : keys) {
+            if (s.contains(k)) return true;
+        }
+        return false;
     }
 }

@@ -15,12 +15,14 @@ import net.neoforged.neoforge.client.event.CalculateDetachedCameraDistanceEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
+import org.lwjgl.glfw.GLFW;
 
 import java.util.List;
 
 /**
  * The pilot's controls on the client. W/A/S/D steer through vanilla input; here: Jump climbs, Sneak or Ctrl descends, R / Left-Click fire all
- * broadsides, Z port, X starboard, C cruise mode, V dock and hover, G the Flight Controls screen, B the 1st / 3rd person chase camera.
+ * broadsides, Z port, X starboard, C cruise mode, H dock and hover, G the Flight Controls screen, B the 1st / 3rd person chase camera.
+ * Cora Push-to-Talk is held while EITHER V or the mouse side button (Button 4) is down; both are rebindable in Controls -> Key Binds.
  * The client only sends orders; the server checks the seat and the cooldowns.
  */
 @EventBusSubscriber(modid = AirshipMod.MOD_ID, value = Dist.CLIENT)
@@ -30,12 +32,15 @@ public final class ClientInput {
     public static final KeyMapping FIRE_PORT = new KeyMapping("key.airship.fire_port", InputConstants.KEY_Z, CATEGORY);
     public static final KeyMapping FIRE_STARBOARD = new KeyMapping("key.airship.fire_starboard", InputConstants.KEY_X, CATEGORY);
     public static final KeyMapping CRUISE = new KeyMapping("key.airship.cruise", InputConstants.KEY_C, CATEGORY);
-    public static final KeyMapping DOCK = new KeyMapping("key.airship.dock", InputConstants.KEY_V, CATEGORY);
+    /** Dock moved from V to H so V is free for Cora Push-to-Talk (two bindings on one key would both fire). */
+    public static final KeyMapping DOCK = new KeyMapping("key.airship.dock", InputConstants.KEY_H, CATEGORY);
     public static final KeyMapping CONTROLS = new KeyMapping("key.airship.controls", InputConstants.KEY_G, CATEGORY);
     public static final KeyMapping CAMERA = new KeyMapping("key.airship.camera", InputConstants.KEY_B, CATEGORY);
     public static final KeyMapping DESCEND = new KeyMapping("key.airship.descend", InputConstants.KEY_LCONTROL, CATEGORY);
-    public static final KeyMapping CORA_PTT = new KeyMapping("key.airship.cora_ptt", InputConstants.KEY_V, CATEGORY);
-    public static final List<KeyMapping> KEYS = List.of(FIRE_CANNONS, FIRE_PORT, FIRE_STARBOARD, CRUISE, DOCK, CONTROLS, CAMERA, DESCEND, CORA_PTT);
+    public static final KeyMapping CORA_PTT = new KeyMapping("key.airship.cora_ptt", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_V, CATEGORY);
+    /** Mouse side button by default; rebind to MB3, MB4 or MB5 in Controls -> Key Binds. */
+    public static final KeyMapping CORA_PTT_MOUSE = new KeyMapping("key.airship.cora_ptt_mouse", InputConstants.Type.MOUSE, GLFW.GLFW_MOUSE_BUTTON_4, CATEGORY);
+    public static final List<KeyMapping> KEYS = List.of(FIRE_CANNONS, FIRE_PORT, FIRE_STARBOARD, CRUISE, DOCK, CONTROLS, CAMERA, DESCEND, CORA_PTT, CORA_PTT_MOUSE);
 
     /** Chase camera: 8 blocks behind the stern, 3.5 blocks up (see AirshipEntity#getEyeHeight and the distance event below). */
     private static boolean chase = true;
@@ -62,6 +67,7 @@ public final class ClientInput {
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
+        CoraVoiceInput.tick(mc, CORA_PTT.isDown(), CORA_PTT_MOUSE.isDown());   // aboard or not: either binding held = talking
         AirshipEntity ship = ship();
         if (ship == null) {
             if (wasAboard) {
