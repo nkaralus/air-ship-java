@@ -138,6 +138,36 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
+    @GameTest(template = "empty")
+    public static void coraDemoRecorderTrainingAndSessionJournalTest(GameTestHelper helper) {
+        try {
+            var tmpRoot = java.nio.file.Files.createTempDirectory("cora_autopsy_test");
+            var recorder = new com.nkaralus.airship.cora.CoraDemoRecorder();
+            recorder.startRecording();
+            recorder.recordEvent("OPEN_CONTAINER", "crosshair", "minecraft:chest", 1);
+            recorder.recordEvent("TRANSFER_ITEM", "last_opened_container", "minecraft:oak_planks", 16);
+            var scriptPath = recorder.saveScript("load_hull_planks", tmpRoot.resolve("cora_scripts"));
+            var loaded = com.nkaralus.airship.cora.CoraDemoRecorder.loadScript(scriptPath);
+            helper.assertTrue(loaded.steps.size() == 2, "Expected 2 recorded demo steps");
+
+            var trainPath = tmpRoot.resolve("cora_training_pairs.jsonl");
+            com.nkaralus.airship.cora.CoraTrainingLogger.logPair(
+                    trainPath, "near chest", "load planks", java.util.List.of("OPEN_CONTAINER", "TRANSFER_ITEM"), "");
+            helper.assertTrue(java.nio.file.Files.isRegularFile(trainPath), "Expected cora_training_pairs.jsonl");
+
+            var journal = new com.nkaralus.airship.cora.CoraSessionJournal(tmpRoot.resolve("cora_sessions"));
+            journal.logConversation("watch me", "{}", "ok", "Watching.");
+            journal.logActionTrace("OPEN_CONTAINER", "crosshair", "VERIFIED", "");
+            journal.logPlayerCorrection("undo", "[]");
+            journal.logMissingCapability("FLY_HOME", "unsupported");
+            var sum = journal.writeSummary();
+            helper.assertTrue(java.nio.file.Files.isRegularFile(sum), "Expected SESSION_SUMMARY.md");
+            helper.succeed();
+        } catch (Exception e) {
+            helper.fail("Unexpected exception: " + e.getMessage());
+        }
+    }
+
     /**
      * One /cora tree on the live server: every subcommand present and usable by every player (a literal a player cannot use makes Brigadier
      * reject the whole line, so note checks the operator level inside instead of with requires()).
