@@ -791,9 +791,31 @@ public class AirshipEntity extends Entity {
                 return true;
             }
             case LEAVE_HELM -> {
-                dismountAllowed = true;
-                player.stopRiding();
-                dismountAllowed = false;
+                dismountPilot(player);
+                return true;
+            }
+            case FORWARD -> {
+                if (!pilot) return false;
+                this.forwardInput = 1.0f;
+                this.lastForwardTick = tickCount;
+                return true;
+            }
+            case REVERSE -> {
+                if (!pilot) return false;
+                this.forwardInput = -1.0f;
+                this.lastForwardTick = tickCount;
+                return true;
+            }
+            case TURN_LEFT -> {
+                if (!pilot) return false;
+                this.turnInput = 1.0f;
+                this.lastTurnTick = tickCount;
+                return true;
+            }
+            case TURN_RIGHT -> {
+                if (!pilot) return false;
+                this.turnInput = -1.0f;
+                this.lastTurnTick = tickCount;
                 return true;
             }
         }

@@ -109,11 +109,21 @@ public final class ClientInput {
         while (CAMERA.consumeClick()) {
             toggleChaseCamera();
         }
-        if (mc.screen == null && mc.player.tickCount % 4 == 0) {
+        if (mc.screen == null && mc.player.tickCount % 2 == 0) {
             if (mc.options.keyJump.isDown()) {
                 send(ShipCommand.ASCEND);
             } else if (mc.options.keyShift.isDown() || DESCEND.isDown()) {
                 send(ShipCommand.DESCEND);
+            }
+            if (mc.options.keyUp.isDown()) {
+                send(ShipCommand.FORWARD);
+            } else if (mc.options.keyDown.isDown()) {
+                send(ShipCommand.REVERSE);
+            }
+            if (mc.options.keyLeft.isDown()) {
+                send(ShipCommand.TURN_LEFT);
+            } else if (mc.options.keyRight.isDown()) {
+                send(ShipCommand.TURN_RIGHT);
             }
         }
     }
