@@ -96,6 +96,28 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
+    @GameTest(template = "empty")
+    public static void coraWorldExecutorPlaceBreakAndHelmTest(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var player = helper.makeMockPlayer(GameType.SURVIVAL);
+        BlockPos target = helper.absolutePos(new BlockPos(2, 2, 2));
+
+        String placed = com.nkaralus.airship.cora.CoraWorldExecutor.placeBlock(
+                level, (net.minecraft.server.level.ServerPlayer) null, target, "minecraft:oak_planks");
+        helper.assertTrue(placed.startsWith("Placed "), "Expected Placed, got: " + placed);
+        helper.assertTrue(level.getBlockState(target).is(Blocks.OAK_PLANKS), "Expected oak_planks in world");
+
+        String broke = com.nkaralus.airship.cora.CoraWorldExecutor.breakBlock(level, target);
+        helper.assertTrue(broke.startsWith("Broke "), "Expected Broke, got: " + broke);
+        helper.assertTrue(level.isEmptyBlock(target), "Expected air after break");
+
+        helper.assertTrue("PLACE_BLOCK".equals(com.nkaralus.airship.cora.CoraActionRouter.tryFastPath("place oak_planks")),
+                "Expected fast-path PLACE_BLOCK");
+        helper.assertTrue("HELM_COMMAND".equals(com.nkaralus.airship.cora.CoraActionRouter.tryFastPath("turn left")),
+                "Expected fast-path HELM_COMMAND");
+        helper.succeed();
+    }
+
     /**
      * One /cora tree on the live server: every subcommand present and usable by every player (a literal a player cannot use makes Brigadier
      * reject the whole line, so note checks the operator level inside instead of with requires()).

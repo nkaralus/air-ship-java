@@ -13,7 +13,9 @@ import java.util.Set;
 public final class CoraActionRouter {
     public static final Set<String> ALLOWED_OPS = Set.of(
             "NONE", "TASK_ADD", "TASK_DONE", "TASK_LIST",
-            "SAVE_IDEA_TO_RAG", "RUN_BLUEPRINT", "INSPECT_SHIP", "SWITCH_FORM", "HELM_ASSIST"
+            "SAVE_IDEA_TO_RAG", "RUN_BLUEPRINT", "INSPECT_SHIP", "SWITCH_FORM", "HELM_ASSIST",
+            "PLACE_BLOCK", "BREAK_BLOCK", "MOVE_TO", "FOLLOW_PLAYER", "DOCK_HOLOGRAM",
+            "HELM_COMMAND", "FIRE_BROADSIDE"
     );
 
     private CoraActionRouter() {}
@@ -101,5 +103,18 @@ public final class CoraActionRouter {
             if (s.contains(k)) return true;
         }
         return false;
+    }
+
+    /** Zero-latency deterministic intent matcher for direct action phrases. Returns null if no fast-path matches. */
+    public static String tryFastPath(String userMsg) {
+        if (userMsg == null || userMsg.isBlank()) return null;
+        String m = userMsg.trim().toLowerCase(Locale.ROOT);
+        if (m.startsWith("place ")) return "PLACE_BLOCK";
+        if (m.startsWith("break ")) return "BREAK_BLOCK";
+        if (m.contains("come here") || m.equals("follow")) return "FOLLOW_PLAYER";
+        if (m.equals("dock")) return "DOCK_HOLOGRAM";
+        if (m.startsWith("cruise") || m.contains("turn left") || m.contains("turn right")) return "HELM_COMMAND";
+        if (m.contains("fire port") || m.contains("fire starboard")) return "FIRE_BROADSIDE";
+        return null;
     }
 }
