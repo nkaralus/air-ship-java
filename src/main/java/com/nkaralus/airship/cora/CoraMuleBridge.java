@@ -67,7 +67,7 @@ public final class CoraMuleBridge {
     public static final String CORA_MIND_URL = System.getProperty("forge.cora.rag", "http://127.0.0.1:8765") + "/api/cora/mind";
     /** The CPU voice sidecar (java-forge-mcp cora_voice_server.py): POST /speak {text, mood}. */
     public static final String VOICE_SPEAK_URL = "http://127.0.0.1:" + CoraServiceConfig.VOICE_PORT + "/speak";
-    public static final String HELP = "[Cora] Talk to me with /cora <anything>. Commands: /cora spawn | dock | follow | voice | status | idea <thought>";
+    public static final String HELP = "[Cora] Talk to me with /cora <anything>. Commands: /cora help | spawn | dock | follow | voice | status | idea <thought>. Say it in your own words: /cora help shows examples.";
 
     private static final ExecutorService VT_EXEC = Executors.newVirtualThreadPerTaskExecutor();
     private static final HttpClient HTTP = HttpClient.newBuilder()
@@ -150,6 +150,10 @@ public final class CoraMuleBridge {
                 .then(word("spawn", ctx -> companionCommand(ctx.getSource(), CoraCompanions::summon)))
                 .then(word("dock", ctx -> companionCommand(ctx.getSource(), CoraCompanions::dock)))
                 .then(word("follow", ctx -> companionCommand(ctx.getSource(), CoraCompanions::follow)))
+                .then(word("help", ctx -> {
+                    CoraHelp.show(ctx.getSource(), isVoiceOn(voiceKey(ctx.getSource())));
+                    return 1;
+                }))
                 .then(word("voice", ctx -> {
                     boolean on = toggleVoice(voiceKey(ctx.getSource()));
                     ctx.getSource().sendSuccess(() -> Component.literal(on

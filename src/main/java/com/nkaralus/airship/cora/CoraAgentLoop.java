@@ -59,7 +59,8 @@ public final class CoraAgentLoop {
             "MOVE_TO", "FOLLOW_PLAYER", "SWITCH_FORM",
             "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
             "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION",
-            "CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM", "DONE", "NONE");
+            "CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM",
+            "SCAN_BUILDING", "RUN_SCRIPT", "DEMO_RECORD", "DONE", "NONE");
     /** Tools that work on the plan itself (undo, learn): they are not steps of it. */
     static final Set<String> META_TOOLS = Set.of("UNDO_LAST_STEP", "LEARN_CORRECTION");
     /** Every tool name that is accepted: the canonical ones plus the older names (kept so saved frames and older prompts keep working). */
@@ -68,7 +69,8 @@ public final class CoraAgentLoop {
             "MOVE_TO", "FOLLOW_PLAYER", "SWITCH_FORM",
             "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
             "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION",
-            "CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM", "DONE", "NONE",
+            "CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM",
+            "SCAN_BUILDING", "RUN_SCRIPT", "DEMO_RECORD", "DONE", "NONE",
             "HELM_COMMAND", "USE_OR_OPEN_TARGET", "TASK_MANAGE", "SAVE_OR_SEARCH_RAG"
     );
     public static final String GEMMA_HOST = "127.0.0.1:8081";
@@ -185,6 +187,8 @@ public final class CoraAgentLoop {
             + "heading (north, east, south, west or degrees), turn_degrees (a number, positive = right), cruise (true or false, only if asked), "
             + "level_hold (true or false, only if asked), dock (true, only if asked to dock), order (turn left, turn right, forward, reverse or stop); "
             + "FIRE_BROADSIDE {\"side\":\"port|starboard|all\"}; REPAIR_SHIP_HULL {} restores every damaged hull block; "
+            + "SCAN_BUILDING {\"name\":\"hut\",\"radius\":12} (or pos1 and pos2 as [x,y,z]) saves the building around the player as a script; RUN_SCRIPT {\"name\":\"hut\"} rebuilds it where the player looks; "
+            + "DEMO_RECORD {\"op\":\"start|stop\",\"name\":\"farm\"} watches the player do a task; UNDO_LAST_STEP {} takes back your last step (also when the player says undo or wrong); "
             + "CRAFT_ITEM {\"item\":\"diamond_sword\",\"count\":1} crafts from the player's inventory; SMELT_ITEM {\"item\":\"raw_iron\",\"count\":8} loads the nearest furnace with the input and fuel; "
             + "EQUIP_ITEM {\"item\":\"iron_helmet\",\"to\":\"player|cora\"}; SORT_CONTAINER {\"container\":\"last\"}; COLLECT_DROPS {\"radius\":8} picks up dropped items; "
             + "FILL_STRUCTURE is FILL_OR_BUILD with shape wall|floor|platform|stairs|tower|box; DOCK_HOLOGRAM {} snaps you into the nearest holo emitter; "
@@ -192,9 +196,16 @@ public final class CoraAgentLoop {
             + "RAG_AND_TASKS {\"op\":\"SEARCH|SAVE|TASK_ADD|TASK_DONE|TASK_LIST\",\"text\":\"...\"}; "
             + "NONE {} for plain conversation; DONE {} when finished. ";
 
+    /** The player never has to know keywords: they talk (typed or by voice) and she maps what they MEAN onto her tools. */
+    static final String NATURAL_LANGUAGE = "The player speaks naturally and may be vague, chatty or ungrammatical: never ask for exact words, pick the tool that matches what they MEAN "
+            + "(put / stash / store = OPEN_AND_TRANSFER deposit; get / grab / pull out = take; make / craft = CRAFT_ITEM; cook / smelt = SMELT_ITEM; turn / fly / head / climb = HELM_SET; "
+            + "shoot / fire = FIRE_BROADSIDE; fix / mend = REPAIR_SHIP_HULL; flip / press / open / switch = USE_BLOCK_OR_ITEM; undo / wrong / no = UNDO_LAST_STEP). "
+            + "\"that chest\", \"the box I used\" and \"it\" mean last_opened_container in WORLD_VIEW; \"that\" and \"there\" mean crosshair_target. Quantities such as \"a few\" or \"all\" are fine. "
+            + "Only talk (tool NONE) when nothing needs doing; never claim you did something you did not use a tool for. ";
+
     static final String SYSTEM_PROMPT = "You are Cora, the companion AI of an airship mod. Answer with ONE JSON object and nothing else: "
             + "{\"thought\":\"short\",\"mood\":\"IDLE_SMILE|CURIOUS|FOCUSED_SCAN|BUILDING_HYPED|PROUD|ALERT_WARNING\",\"tool\":\"TOOL\",\"args\":{},"
-            + "\"reply\":\"one short sentence to say aloud\",\"done\":true}. " + TOOL_DOCS
+            + "\"reply\":\"one short sentence to say aloud\",\"done\":true}. " + NATURAL_LANGUAGE + TOOL_DOCS
             + "Set done=true when the request is complete (usually right after one tool). After a TOOL_RESULT you may use another tool (done=false) or answer DONE. "
             + "When a PLAN is given, carry it out in order, one tool per answer, with exactly its tool and args (change them only if a TOOL_RESULT says Blocked).";
 
@@ -202,7 +213,7 @@ public final class CoraAgentLoop {
             + "your tasks and recent actions) and the REQUEST, then answer with ONE JSON object and nothing else: "
             + "{\"thought\":\"how you reasoned\",\"mood\":\"CURIOUS\",\"plan\":[{\"tool\":\"TOOL\",\"args\":{},\"why\":\"short\"}],\"reply\":\"one short sentence to say aloud\"}. "
             + "Give the SHORTEST ordered plan of at most " + MAX_AGENT_STEPS + " steps that fulfils the request; an empty plan with a helpful reply when it only needs talking or looking. "
-            + "A fast executor will carry out each step exactly as written, so be concrete: real block ids, real numbers, in the right order. " + TOOL_DOCS;
+            + "A fast executor will carry out each step exactly as written, so be concrete: real block ids, real numbers, in the right order. " + NATURAL_LANGUAGE + TOOL_DOCS;
 
     /** One Qwen request: the rules, the world view and the player's line (with Gemma's plan when there is one), the steps so far, and the schema that forces a valid frame. */
     public static String buildRequest(String worldView, String userText, JsonArray history, @Nullable JsonArray plan) {
@@ -272,7 +283,7 @@ public final class CoraAgentLoop {
 
     // ------------------------------------------------------------------------------------------------ tolerant parsing
 
-    private static String normalizeTool(String raw) {
+    static String normalizeTool(String raw) {
         return raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]+", "_").replaceAll("^_|_$", "");
     }
 
@@ -668,6 +679,21 @@ public final class CoraAgentLoop {
             f.args.addProperty("count", sm.group(1) == null || sm.group(1).equals("all") ? 64 : Integer.parseInt(sm.group(1)));
             return f;
         }
+        Matcher scan = Pattern.compile("^(?:scan|capture|save|copy|record|export)\\s+(?:this|the|that|my)?\\s*(?:building|house|structure|build|base|ship)?\\s*(?:as|called|named)?\\s*([a-z0-9_ -]*)$").matcher(m);
+        if (scan.matches() && m.matches(".*(building|house|structure|build|base|scan).*")) {
+            return frame("SCAN_BUILDING", "Scanning.", "name", scan.group(1).trim().isEmpty() ? "building" : scan.group(1).trim().replace(' ', '_'));
+        }
+        Matcher run = Pattern.compile("^(?:build|rebuild|run|replay|place)\\s+(?:the\\s+)?(?:script\\s+)?([a-z0-9_-]+)\\s+(?:here|there|again|at (?:my|the) crosshair)$").matcher(m);
+        if (run.matches() && java.nio.file.Files.isRegularFile(CoraScripts.scriptsDir().resolve(CoraScripts.safeName(run.group(1)) + ".json"))) {
+            return frame("RUN_SCRIPT", "Building it.", "name", run.group(1));
+        }
+        Matcher demo = Pattern.compile("^(?:watch me|start recording|record(?: a)? demo(?:nstration)?|learn from me)(?:.*(?:called|named|as)\\s+([a-z0-9_ -]+))?.*$").matcher(m);
+        if (demo.matches()) {
+            return frame("DEMO_RECORD", "Watching.", "op", "start", "name", demo.group(1) == null ? "demo" : demo.group(1).trim().replace(' ', '_'));
+        }
+        if (m.matches("^(stop|end|finish|save)\\s+(recording|the demo|the demonstration|watching).*")) {
+            return frame("DEMO_RECORD", "Saved.", "op", "stop", "name", "demo");
+        }
         if (m.matches("^(sort|organi[sz]e|tidy)\\b.*(chest|box|barrel|container).*")) {
             return frame("SORT_CONTAINER", "Sorting.", "container", m.contains("last") || m.contains("used") ? "last" : "");
         }
@@ -755,6 +781,63 @@ public final class CoraAgentLoop {
                 frame.args.addProperty("z", c.group(3));
             }
         }
+    }
+
+    /** SCAN_BUILDING: the box {@code pos1}/{@code pos2}, else {@code radius} (default 12) around the player, saved as a script and a structure. */
+    private static String scanBuilding(ServerLevel level, @Nullable ServerPlayer player, JsonObject args) {
+        if (player == null) {
+            return "Blocked: there is no player";
+        }
+        String name = CoraWorldExecutor.text(args, "name");
+        int r = Math.max(1, Math.min(48, CoraWorldExecutor.intArg(args, "radius", 12)));
+        BlockPos center = player.blockPosition();
+        BlockPos p1 = center.offset(-r, -r, -r);
+        BlockPos p2 = center.offset(r, r, r);
+        if (args.has("pos1") && args.has("pos2") && args.get("pos1").isJsonArray() && args.get("pos2").isJsonArray()
+                && args.getAsJsonArray("pos1").size() >= 3 && args.getAsJsonArray("pos2").size() >= 3) {
+            try {
+                var a = args.getAsJsonArray("pos1");
+                var b = args.getAsJsonArray("pos2");
+                p1 = new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt());
+                p2 = new BlockPos(b.get(0).getAsInt(), b.get(1).getAsInt(), b.get(2).getAsInt());
+            } catch (RuntimeException e) {
+                return "Blocked: pos1 and pos2 must be [x, y, z] numbers";
+            }
+        }
+        try {
+            CoraScripts.Scan scan = CoraScripts.scan(level, name.isEmpty() ? "building" : name, p1, p2);
+            if (scan.blocks() == 0) {
+                return "Blocked: there are no blocks within " + r + " blocks of you";
+            }
+            return "Scanned " + scan.blocks() + " blocks as " + scan.name() + " (" + CoraScripts.paletteSummary(scan.palette(), 4) + ") -> " + scan.script()
+                    + (scan.structure() != null ? " and " + scan.structure() : "") + "; say \"build " + scan.name() + " here\" to rebuild it";
+        } catch (IllegalArgumentException | java.io.IOException e) {
+            return "Blocked: " + e.getMessage();
+        }
+    }
+
+    /** DEMO_RECORD {@code op} start | stop, {@code name}: "watch me" records what the player does (open, place, break) until stopped, then saves {@code demo_<name>.json}. */
+    private static String demoRecord(JsonObject args) {
+        String op = CoraWorldExecutor.text(args, "op").toLowerCase(Locale.ROOT);
+        CoraDemoRecorder rec = CoraDemoRecorder.shared();
+        if (op.startsWith("stop") || op.equals("save") || op.equals("end")) {
+            if (!rec.isRecording()) {
+                return "Blocked: I am not recording a demonstration";
+            }
+            String name = CoraWorldExecutor.text(args, "name");
+            int steps = rec.size();
+            try {
+                java.nio.file.Path out = rec.saveScript("demo_" + CoraScripts.safeName(name.isEmpty() ? "demo" : name), CoraScripts.scriptsDir());
+                return "Saved the demonstration (" + steps + " steps) to " + out;
+            } catch (java.io.IOException e) {
+                return "Blocked: could not save the demonstration (" + e.getMessage() + ")";
+            }
+        }
+        if (rec.isRecording()) {
+            return "Blocked: already watching you (say stop recording to save it)";
+        }
+        rec.startRecording();
+        return "Watching: do the task once (open chests, place and break blocks), then say stop recording";
     }
 
     // ------------------------------------------------------------------------------------------------ lessons (Mule RAG, source cora-lessons)
@@ -981,6 +1064,16 @@ public final class CoraAgentLoop {
             case "FILL_STRUCTURE" -> CoraWorldExecutor.fillOrBuild(level, player, args, budget);
             case "COLLECT_DROPS" -> CoraInventoryTools.collectDrops(level, player, args);
             case "DOCK_HOLOGRAM" -> CoraWorldExecutor.dockHologram(level, player);
+            case "SCAN_BUILDING" -> scanBuilding(level, player, args);
+            case "RUN_SCRIPT" -> {
+                BlockPos origin = CoraWorldExecutor.explicitPos(args, player);
+                if (origin == null && player != null) {
+                    origin = CoraWorldExecutor.placeTarget(player, 8.0);
+                }
+                yield origin == null ? "Blocked: no place to build (give x, y, z or look at a block)"
+                        : CoraScripts.replay(level, player, CoraWorldExecutor.text(args, "name"), origin);
+            }
+            case "DEMO_RECORD" -> demoRecord(args);
             case "UNDO_LAST_STEP" -> player == null ? "Blocked: there is no player" : CoraStepHarness.undoLast(player.getUUID(), level, player).text();
             case "LEARN_CORRECTION" -> learn(frame, ctx, player);
             case "DONE" -> "Loop complete: " + frame.reply;
@@ -1123,6 +1216,10 @@ public final class CoraAgentLoop {
 
     /** Starts one turn of the loop for whoever ran the command. Server thread; returns at once, the rest follows the models' answers. */
     public static void start(CommandSourceStack src, String userText, boolean speak) {
+        if (CoraHelp.isHelpRequest(userText)) {
+            CoraHelp.show(src, speak);                                                   // "help" / "what can you do": the cheat sheet, no model needed
+            return;
+        }
         Run run = new Run(src, userText, speak);
         CoraCorrection.Parsed correction = CoraCorrection.parse(userText, isWorking(run.key));
         if (correction.correction()) {

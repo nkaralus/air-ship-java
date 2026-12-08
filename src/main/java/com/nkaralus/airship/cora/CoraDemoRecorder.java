@@ -37,6 +37,17 @@ public final class CoraDemoRecorder {
         public List<DemoStep> steps = new ArrayList<>();
     }
 
+    private static final CoraDemoRecorder SHARED = new CoraDemoRecorder();
+
+    /** The one recorder the game uses (PlayerInteractionMemory feeds it while it records). */
+    public static CoraDemoRecorder shared() {
+        return SHARED;
+    }
+
+    public synchronized int size() {
+        return buffer.size();
+    }
+
     private boolean recording = false;
     private final List<DemoStep> buffer = new ArrayList<>();
 
@@ -49,7 +60,7 @@ public final class CoraDemoRecorder {
         return recording;
     }
 
-    public void recordEvent(String event, String target, String itemOrBlock, int count) {
+    public synchronized void recordEvent(String event, String target, String itemOrBlock, int count) {
         if (!recording) return;
         buffer.add(new DemoStep(event, target, itemOrBlock, count));
     }

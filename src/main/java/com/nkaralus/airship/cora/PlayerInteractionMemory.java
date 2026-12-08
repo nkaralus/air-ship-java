@@ -78,6 +78,10 @@ public final class PlayerInteractionMemory {
     }
 
     private static void remember(ServerPlayer player, String action, String detail) {
+        if (CoraDemoRecorder.shared().isRecording()) {                              // "watch me": what the player does becomes the demonstration
+            int space = detail.indexOf(' ');
+            CoraDemoRecorder.shared().recordEvent(action.toUpperCase(java.util.Locale.ROOT), space < 0 ? "" : detail.substring(space + 1), space < 0 ? detail : detail.substring(0, space), 1);
+        }
         CoraMuleBridge.context().recordPlayerAction(player.getUUID(), action, detail, player.serverLevel().getServer().getTickCount());
         dirty = true;
     }

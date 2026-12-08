@@ -197,10 +197,10 @@ public final class CoraGameTests {
         var cora = dispatcher.getRoot().getChild("cora");
         helper.assertTrue(cora != null, "/cora is not registered");
         Set<String> children = cora.getChildren().stream().map(n -> n.getName()).collect(Collectors.toSet());
-        for (String name : new String[]{"msg", "idea", "voice", "spawn", "dock", "follow", "status", "note"}) {
+        for (String name : new String[]{"msg", "idea", "voice", "spawn", "dock", "follow", "status", "note", "help"}) {
             helper.assertTrue(children.contains(name), "/cora " + name + " is missing; found " + children);
         }
-        helper.assertTrue(children.size() == 8, "/cora has unexpected children (a second registration?): " + children);
+        helper.assertTrue(children.size() == 9, "/cora has unexpected children (a second registration?): " + children);
         var player = helper.makeMockPlayer(GameType.SURVIVAL).createCommandSourceStack().withPermission(0);
         helper.assertTrue(cora.canUse(player), "a normal player cannot use /cora");
         helper.assertTrue(cora.getChild("spawn").canUse(player) && cora.getChild("dock").canUse(player) && cora.getChild("follow").canUse(player), "spawn / dock / follow must be open to every player");
@@ -1589,6 +1589,238 @@ public final class CoraGameTests {
             level.removeBlock(base, false);
             resetAgentHooks();
         }
+        helper.succeed();
+    }
+
+    private static java.util.concurrent.CompletableFuture<String[]> http(String method, int port, String path, String contentType, String body) {
+        var builder = java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + port + path)).timeout(java.time.Duration.ofSeconds(20));
+        if (method.equals("POST")) {
+            builder.header("Content-Type", contentType).POST(java.net.http.HttpRequest.BodyPublishers.ofString(body));
+        } else {
+            builder.GET();
+        }
+        return java.net.http.HttpClient.newHttpClient().sendAsync(builder.build(), java.net.http.HttpResponse.BodyHandlers.ofString())
+                .thenApply(r -> new String[]{String.valueOf(r.statusCode()), r.body()});
+    }
+
+    /**
+     * The live remote bridge over real HTTP on a free loopback port: /cora/look reports Cora and her surroundings, /cora/act runs a tool and returns its
+     * verified result, a bad tool or a non-JSON post is refused, and /cora/scan_structure writes a multi-block building (with stair properties) as a
+     * replayable script and a structure file; the building is then removed and rebuilt from the script, block state for block state.
+     */
+    @GameTest(template = "empty", timeoutTicks = 200, batch = "cora_batch_remote")
+    public static void coraRemoteBridgeLooksActsAndScansBuildingsOverHttp(GameTestHelper helper) throws Exception {
+        var level = helper.getLevel();
+        var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
+        CoraMuleBridge.setContextForTest(ctx);
+        var sp = agentPlayer(helper);
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("cora_remote_test");
+        com.nkaralus.airship.cora.CoraScripts.setDirsForTest(tmp.resolve("cora_scripts"), tmp.resolve("structures"));
+        com.nkaralus.airship.cora.CoraRemoteBridge.setSubjectForTest(sp);
+        int port = com.nkaralus.airship.cora.CoraRemoteBridge.start(level.getServer(), 0);
+        helper.assertTrue(com.nkaralus.airship.cora.CoraRemoteBridge.localAddress().getAddress().isLoopbackAddress(), "the bridge must bind loopback only");
+        helper.assertTrue(com.nkaralus.airship.cora.CoraCompanions.summon(sp).ok(), "could not wake the drone");
+        var drone = com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp);
+        BlockPos origin = sp.blockPosition().offset(4, 0, 4);
+        List<BlockPos> cells = new java.util.ArrayList<>();
+        for (int x = 0; x < 3; x++) {
+            for (int z = 0; z < 3; z++) {
+                cells.add(origin.offset(x, 0, z));
+            }
+        }
+        cells.add(origin.offset(0, 1, 0));
+        cells.add(origin.offset(2, 1, 2));
+        cells.add(origin.offset(1, 1, 1));
+        level.setBlock(origin.offset(0, 0, 0), Blocks.COBBLESTONE.defaultBlockState(), 3);
+        for (BlockPos p : cells.subList(0, 9)) {
+            if (!p.equals(origin)) {
+                level.setBlock(p, Blocks.STONE_BRICKS.defaultBlockState(), 3);
+            }
+        }
+        level.setBlock(origin.offset(0, 1, 0), Blocks.OAK_STAIRS.defaultBlockState().setValue(net.minecraft.world.level.block.StairBlock.FACING, net.minecraft.core.Direction.EAST)
+                .setValue(net.minecraft.world.level.block.StairBlock.HALF, net.minecraft.world.level.block.state.properties.Half.TOP), 3);
+        level.setBlock(origin.offset(2, 1, 2), Blocks.GLASS.defaultBlockState(), 3);
+        level.setBlock(origin.offset(1, 1, 1), Blocks.GOLD_BLOCK.defaultBlockState(), 3);
+        List<net.minecraft.world.level.block.state.BlockState> original = cells.stream().map(level::getBlockState).toList();
+        BlockPos far = origin.offset(8, 0, 0);
+        String box = "{\"name\":\"remote test\",\"pos1\":[" + origin.getX() + "," + origin.getY() + "," + origin.getZ() + "],\"pos2\":[" + (origin.getX() + 2) + "," + (origin.getY() + 1) + "," + (origin.getZ() + 2) + "]}";
+        var look = http("GET", port, "/cora/look", null, null);
+        var act = http("POST", port, "/cora/act", "application/json", "{\"tool\":\"PLACE_BLOCK\",\"args\":{\"block_id\":\"minecraft:gold_block\",\"x\":" + far.getX() + ",\"y\":" + far.getY() + ",\"z\":" + far.getZ() + "}}");
+        var badTool = http("POST", port, "/cora/act", "application/json", "{\"tool\":\"LAUNCH_NUKES\"}");
+        var notJson = http("POST", port, "/cora/act", "text/plain", "{\"tool\":\"PLACE_BLOCK\"}");
+        var scan = http("POST", port, "/cora/scan_structure", "application/json", box);
+        helper.startSequence()
+                .thenExecuteAfter(30, () -> {
+                    try {
+                        helper.assertTrue(look.isDone() && act.isDone() && badTool.isDone() && notJson.isDone() && scan.isDone(), "the bridge did not answer every request");
+                        var l = com.google.gson.JsonParser.parseString(look.join()[1]).getAsJsonObject();
+                        helper.assertTrue(look.join()[0].equals("200") && l.get("cora").getAsJsonObject().get("form").getAsString().equals("DRONE")
+                                && l.getAsJsonObject("cora").getAsJsonArray("pos").size() == 3 && l.has("blocks") && l.has("crosshair") && l.getAsJsonObject("player").has("yaw"), "look: " + look.join()[1]);
+                        var a = com.google.gson.JsonParser.parseString(act.join()[1]).getAsJsonObject();
+                        helper.assertTrue(act.join()[0].equals("200") && a.get("ok").getAsBoolean() && a.get("result").getAsString().startsWith("Placed minecraft:gold_block")
+                                && level.getBlockState(far).is(Blocks.GOLD_BLOCK), "act: " + act.join()[1]);
+                        helper.assertTrue(badTool.join()[0].equals("422") && badTool.join()[1].contains("unknown tool"), "a bad tool must be refused: " + badTool.join()[1]);
+                        helper.assertTrue(notJson.join()[0].equals("415"), "a non-JSON post must be refused: " + notJson.join()[0]);
+                        var s = com.google.gson.JsonParser.parseString(scan.join()[1]).getAsJsonObject();
+                        helper.assertTrue(scan.join()[0].equals("200") && s.get("blocks").getAsInt() == 12 && s.getAsJsonObject("palette").size() == 5, "scan: " + scan.join()[1]);
+                        java.nio.file.Path script = java.nio.file.Path.of(s.get("script").getAsString());
+                        java.nio.file.Path structure = java.nio.file.Path.of(s.get("structure").getAsString());
+                        helper.assertTrue(java.nio.file.Files.isRegularFile(script) && script.getParent().equals(tmp.resolve("cora_scripts")) && java.nio.file.Files.isRegularFile(structure), "files were not written");
+                        var st = com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(structure)).getAsJsonObject();
+                        helper.assertTrue(st.getAsJsonArray("blocks").size() == 12 && st.getAsJsonArray("size").get(1).getAsInt() == 2
+                                && st.getAsJsonArray("palette").toString().contains("minecraft:oak_stairs[facing=east,half=top"), "structure file: " + st);
+                        // tear the building down and build it again from the script
+                        for (BlockPos p : cells) {
+                            level.removeBlock(p, false);
+                        }
+                        String rebuilt = com.nkaralus.airship.cora.CoraScripts.replay(level, sp, "remote test", origin);
+                        helper.assertTrue(rebuilt.startsWith("Built 12 blocks"), "replay: " + rebuilt);
+                        for (int i = 0; i < cells.size(); i++) {
+                            helper.assertTrue(level.getBlockState(cells.get(i)) == original.get(i), "block " + cells.get(i) + " came back as " + level.getBlockState(cells.get(i)) + ", expected " + original.get(i));
+                        }
+                    } catch (java.io.IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    } finally {
+                        com.nkaralus.airship.cora.CoraRemoteBridge.stop();
+                        com.nkaralus.airship.cora.CoraRemoteBridge.setSubjectForTest(null);
+                        com.nkaralus.airship.cora.CoraScripts.setDirsForTest(null, null);
+                        for (BlockPos p : cells) {
+                            level.removeBlock(p, false);
+                        }
+                        level.removeBlock(far, false);
+                        drone.discard();
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** "help" and "what can you do" (typed, spoken or /cora help) print the cheat sheet and speak a short summary, without asking a model. */
+    @GameTest(template = "empty", batch = "cora_batch_help")
+    public static void coraHelpListsWhatToSayAndSpeaksASummary(GameTestHelper helper) {
+        for (String yes : new String[]{"help", "Help!", "what can you do", "Cora, what can you do?", "hey cora what can I say", "what are your commands", "show me the cheat sheet", "how do I talk to you"}) {
+            helper.assertTrue(com.nkaralus.airship.cora.CoraHelp.isHelpRequest(yes), "'" + yes + "' should show the help");
+        }
+        for (String no : new String[]{"help me build a house", "build a tower", "put my diamonds in the box I used last", "what do you see", "I need help with the ship"}) {
+            helper.assertTrue(!com.nkaralus.airship.cora.CoraHelp.isHelpRequest(no), "'" + no + "' must be a normal request");
+        }
+        String sheet = String.join("\n", com.nkaralus.airship.cora.CoraHelp.lines());
+        for (String word : new String[]{"Build:", "Chests:", "craft a diamond sword", "smelt my raw iron", "Airship:", "fire the port cannons", "repair the hull", "dock in the hologram", "undo that", "scan this building", "record demo"}) {
+            helper.assertTrue(sheet.contains(word), "the cheat sheet lacks " + word);
+        }
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        List<String> spoken = new java.util.ArrayList<>();
+        List<String> sent = new java.util.ArrayList<>();
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> spoken.add(text));
+        CoraMuleBridge.setBrainForTest(request -> {
+            sent.add(request);
+            return brainSays("{\"tool\":\"NONE\",\"reply\":\"model was asked\",\"done\":true}");
+        });
+        Capture typed = new Capture();
+        Capture natural = new Capture();
+        var sp = agentPlayer(helper);
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> spoken.add(text));
+        try {
+            helper.assertTrue(run(helper, sourceFor(helper, typed, sp), "cora help") == 1, "/cora help did not run");
+            run(helper, sourceFor(helper, natural, sp), "cora what can you do");
+            helper.assertTrue(typed.has("[Cora Help]") && typed.has("Chests:") && natural.has("[Cora Help]"), "the list was not printed: " + typed.lines + natural.lines);
+            helper.assertTrue(spoken.size() == 2 && spoken.get(0).equals(com.nkaralus.airship.cora.CoraHelp.SPOKEN), "the summary was not spoken: " + spoken);
+            helper.assertTrue(sent.isEmpty(), "help must not wait for a model");
+        } finally {
+            resetAgentHooks();
+        }
+        helper.succeed();
+    }
+
+    /** The models are told to map plain words onto tools, and every tool is documented in what they read. */
+    @GameTest(template = "empty")
+    public static void coraPromptsAskForNaturalLanguageAndDocumentEveryTool(GameTestHelper helper) {
+        String request = com.nkaralus.airship.cora.CoraAgentLoop.buildRequest("{}", "stash my coal", new com.google.gson.JsonArray());
+        helper.assertTrue(request.contains("never ask for exact words") && request.contains("last_opened_container") && request.contains("never claim you did something"), "the natural-language rules are missing");
+        String plan = com.nkaralus.airship.cora.CoraAgentLoop.buildPlanRequest("{}", "stash my coal", true);
+        helper.assertTrue(plan.contains("never ask for exact words"), "the planner must read the natural-language rules too");
+        for (String tool : com.nkaralus.airship.cora.CoraAgentLoop.CANONICAL_TOOLS) {
+            if (!tool.equals("DONE") && !tool.equals("NONE")) {
+                helper.assertTrue(request.contains(tool), tool + " is not documented in the prompt");
+            }
+        }
+        for (String t : new String[]{"SCAN_BUILDING", "RUN_SCRIPT", "DEMO_RECORD", "UNDO_LAST_STEP", "DOCK_HOLOGRAM", "SMELT_ITEM"}) {
+            helper.assertTrue(com.nkaralus.airship.cora.CoraAgentLoop.CANONICAL_TOOLS.contains(t), t + " is not offered");
+        }
+        var scan = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(scan, "scan this building as old hut");
+        helper.assertTrue(scan.tool.equals("SCAN_BUILDING") && scan.args.get("name").getAsString().equals("old_hut"), "scan: " + scan.tool + scan.args);
+        var watch = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(watch, "watch me, record demo called farm run");
+        helper.assertTrue(watch.tool.equals("DEMO_RECORD") && watch.args.get("op").getAsString().equals("start") && watch.args.get("name").getAsString().equals("farm_run"), "demo: " + watch.tool + watch.args);
+        var stop = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(stop, "stop recording");
+        helper.assertTrue(stop.tool.equals("DEMO_RECORD") && stop.args.get("op").getAsString().equals("stop"), "stop: " + stop.tool + stop.args);
+        helper.succeed();
+    }
+
+    /** SCAN_BUILDING saves what stands around the player, RUN_SCRIPT builds it again, and DEMO_RECORD records what the player does between start and stop. */
+    @GameTest(template = "empty")
+    public static void coraScansBuildsFromScriptsAndWatchesDemonstrations(GameTestHelper helper) throws Exception {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("cora_scan_test");
+        com.nkaralus.airship.cora.CoraScripts.setDirsForTest(tmp.resolve("scripts"), null);
+        var log = new com.nkaralus.airship.cora.CoraWorldExecutor.UndoLog();
+        var tool = toolsFor(sp, log);
+        BlockPos a = sp.blockPosition().offset(3, 0, 0);
+        List<BlockPos> hut = List.of(a, a.above(), a.east(), a.east().above(), a.above(2));
+        try {
+            for (BlockPos p : hut) {
+                level.setBlock(p, Blocks.BRICKS.defaultBlockState(), 3);
+            }
+            String r = tool.run("SCAN_BUILDING", "{\"name\":\"hut\",\"pos1\":[" + a.getX() + "," + a.getY() + "," + a.getZ() + "],\"pos2\":[" + (a.getX() + 1) + "," + (a.getY() + 2) + "," + a.getZ() + "]}");
+            helper.assertTrue(r.startsWith("Scanned 5 blocks as hut (5x minecraft:bricks)") && java.nio.file.Files.isRegularFile(tmp.resolve("scripts").resolve("hut.json")), "SCAN_BUILDING: " + r);
+            for (BlockPos p : hut) {
+                level.removeBlock(p, false);
+            }
+            BlockPos at = a.offset(0, 0, 5);
+            r = tool.run("RUN_SCRIPT", "{\"name\":\"hut\",\"x\":" + at.getX() + ",\"y\":" + at.getY() + ",\"z\":" + at.getZ() + "}");
+            helper.assertTrue(r.startsWith("Built 5 blocks from hut") && level.getBlockState(at.above(2)).is(Blocks.BRICKS) && level.getBlockState(at.east().above()).is(Blocks.BRICKS), "RUN_SCRIPT: " + r);
+            helper.assertTrue(tool.run("RUN_SCRIPT", "{\"name\":\"nothing\",\"x\":1,\"y\":1,\"z\":1}").startsWith("Blocked: there is no script called nothing"), "an unknown script");
+            undoAll(sp, log);
+            helper.assertTrue(level.isEmptyBlock(at.above(2)) && level.isEmptyBlock(at), "the rebuilt hut was not removed by the undo");
+
+            helper.assertTrue(tool.run("DEMO_RECORD", "{\"op\":\"stop\"}").startsWith("Blocked: I am not recording"), "stop without start");
+            helper.assertTrue(tool.run("DEMO_RECORD", "{\"op\":\"start\",\"name\":\"farm\"}").startsWith("Watching"), "start");
+            com.nkaralus.airship.cora.CoraDemoRecorder.shared().recordEvent("PLACED_BLOCK", "[1,2,3]", "minecraft:stone", 1);
+            r = tool.run("DEMO_RECORD", "{\"op\":\"stop\",\"name\":\"farm\"}");
+            helper.assertTrue(r.startsWith("Saved the demonstration (1 steps)") && java.nio.file.Files.isRegularFile(tmp.resolve("scripts").resolve("demo_farm.json")), "stop: " + r);
+        } finally {
+            com.nkaralus.airship.cora.CoraScripts.setDirsForTest(null, null);
+            for (BlockPos p : hut) {
+                level.removeBlock(p, false);
+            }
+            resetAgentHooks();
+        }
+        helper.succeed();
+    }
+
+    /** Qwen on :8082 always launches from the manifest's file or, failing that, from a scan of its directories; a 3B GGUF becomes the :8081 co-worker; no Gemma and no 3B means one quiet brain. */
+    @GameTest(template = "empty")
+    public static void coraServicesAlwaysFindTheBrainAndOnlyAddACoworkerWhenThereIsA3B(GameTestHelper helper) throws Exception {
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("cora_services_test");
+        java.nio.file.Path exe = java.nio.file.Files.writeString(tmp.resolve("llama-server.exe"), "x");
+        java.nio.file.Path models = java.nio.file.Files.createDirectories(tmp.resolve("models").resolve("abc"));
+        java.nio.file.Path four = java.nio.file.Files.writeString(models.resolve("Qwen_3_4b-Q6_K.gguf"), "x");
+        String json = "{\"llama_server\":{\"path\":" + com.google.gson.JsonParser.parseString("\"" + exe.toString().replace("\\", "\\\\") + "\"") + "},\"scan\":{\"dirs\":[" + com.google.gson.JsonParser.parseString("\"" + tmp.resolve("models").toString().replace("\\", "\\\\") + "\"") + "]}}";
+        java.nio.file.Path manifest = java.nio.file.Files.writeString(tmp.resolve("manifest.json"), json);
+        var one = com.nkaralus.airship.cora.CoraServiceConfig.load(manifest, java.util.Map.of(), tmp.resolve("logs"));
+        helper.assertTrue(one.size() == 2 && one.get(0).name().equals("brain") && one.get(0).launchable() && one.get(0).argv().contains(four.toString()) && one.get(0).port() == 8082,
+                "the brain was not found by scanning, and nothing else may be added: " + one);
+        helper.assertTrue(one.stream().noneMatch(s -> s.port() == 8081), "with no 3B GGUF there must be no :8081 service (and no error)");
+        java.nio.file.Path three = java.nio.file.Files.writeString(models.resolve("Qwen2.5-3B-Instruct-Q4_K_M.gguf"), "x");
+        var two = com.nkaralus.airship.cora.CoraServiceConfig.load(manifest, java.util.Map.of(), tmp.resolve("logs"));
+        var co = two.stream().filter(s -> s.name().equals("coworker")).findFirst().orElse(null);
+        helper.assertTrue(two.get(0).argv().contains(four.toString()) && co != null && co.port() == 8081 && co.argv().contains(three.toString()) && co.argv().contains("--no-mmap")
+                && co.argv().contains("2048") && co.launchable(), "the 3B was not wired to :8081 with --no-mmap -c 2048: " + two);
+        helper.assertTrue(!co.argv().contains(four.toString()), "the co-worker must never reuse the brain's file");
         helper.succeed();
     }
 }

@@ -234,6 +234,28 @@ public final class CoraWorldExecutor {
     /** Places one block, or returns why not (null = placed). Never overwrites a block that is not air or replaceable. Registers its undo. */
     @Nullable
     private static String tryPlace(ServerLevel level, @Nullable ServerPlayer actor, BlockPos pos, Block block) {
+        return tryPlace(level, actor, pos, block.defaultBlockState());
+    }
+
+    /** The block state a name means: {@code minecraft:oak_stairs[facing=north,half=top]} with its properties, or the plain block's default state; null when unknown. */
+    @Nullable
+    public static BlockState stateOf(String blockId) {
+        if (blockId.contains("[")) {
+            try {
+                String id = blockId.contains(":") ? blockId : "minecraft:" + blockId;
+                BlockState parsed = net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), id, false).blockState();
+                return parsed.isAir() ? null : parsed;
+            } catch (com.mojang.brigadier.exceptions.CommandSyntaxException | RuntimeException e) {
+                return null;
+            }
+        }
+        Block block = blockById(blockId);
+        return block == null ? null : block.defaultBlockState();
+    }
+
+    @Nullable
+    private static String tryPlace(ServerLevel level, @Nullable ServerPlayer actor, BlockPos pos, BlockState state) {
+        Block block = state.getBlock();
         String why = denied(level, actor, pos);
         if (why != null) {
             return why;
@@ -244,7 +266,7 @@ public final class CoraWorldExecutor {
         }
         FakePlayer fp = FakePlayerFactory.getMinecraft(level);
         fp.setPos(pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5);
-        if (!level.setBlockAndUpdate(pos, block.defaultBlockState())) {
+        if (!level.setBlockAndUpdate(pos, state)) {
             return "the world refused the block";
         }
         BlockPos at = pos.immutable();
@@ -259,11 +281,12 @@ public final class CoraWorldExecutor {
     }
 
     public static String placeBlock(ServerLevel level, ServerPlayer actor, BlockPos pos, String blockId) {
-        Block block = blockById(blockId);
-        if (block == null) {
+        BlockState state = stateOf(blockId);
+        if (state == null) {
             return "Blocked: unknown block " + blockId;
         }
-        String why = tryPlace(level, actor, pos, block);
+        Block block = state.getBlock();
+        String why = tryPlace(level, actor, pos, state);
         return why == null ? "Placed " + BuiltInRegistries.BLOCK.getKey(block) + " at " + at(pos) : "Blocked: " + why + " (" + at(pos) + ")";
     }
 
@@ -387,10 +410,11 @@ public final class CoraWorldExecutor {
         if (blockId.isEmpty()) {
             blockId = text(args, "block");
         }
-        Block block = blockById(blockId.isEmpty() ? "minecraft:oak_planks" : blockId);
-        if (block == null) {
+        BlockState placeState = stateOf(blockId.isEmpty() ? "minecraft:oak_planks" : blockId);
+        if (placeState == null) {
             return "Blocked: unknown block " + blockId;
         }
+        Block block = placeState.getBlock();
         BlockPos anchor = explicitPos(args, actor);
         if (anchor == null && actor != null) {
             anchor = placeTarget(actor, 8.0);
@@ -503,7 +527,7 @@ public final class CoraWorldExecutor {
                 firstWhy = firstWhy == null ? "the " + MAX_BLOCKS_PER_PLAN + "-block budget for this request ran out" : firstWhy;
                 continue;
             }
-            String why = tryPlace(level, actor, pos, block);
+            String why = tryPlace(level, actor, pos, placeState);
             if (why == null) {
                 budget.take();
                 placed++;

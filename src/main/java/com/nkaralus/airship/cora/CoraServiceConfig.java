@@ -28,7 +28,10 @@ import java.util.regex.Pattern;
 public final class CoraServiceConfig {
     public static final int BRAIN_PORT = 8082;
     public static final int VOICE_PORT = 8085;
+    /** The planner / co-worker port (Gemma's, when a Gemma GGUF is installed). Without Gemma a 3B Qwen may serve it; without either Cora runs single-brain. */
+    public static final int COWORKER_PORT = 8081;
     public static final String BRAIN_MODEL_NAME = "qwen2.5-3b-instruct";
+    private static final Pattern QWEN_3B = Pattern.compile("(?i).*qwen[^\\\\/]*?3b[^\\\\/]*\\.gguf$");
     private static final Pattern SMALL_QWEN = Pattern.compile("(?i).*qwen[^\\\\/]*?(3b|4b)[^\\\\/]*\\.gguf$");
 
     /** One service: its argv (empty when it cannot be launched), log file, and why not when {@code problem} is set. */
@@ -57,6 +60,10 @@ public final class CoraServiceConfig {
         List<Service> services = new ArrayList<>();
         services.add(brain(root, readProblem, env, logDir.resolve("cora_brain.log")));
         services.add(voice(root, env, logDir.resolve("cora_voice.log")));
+        Service coworker = coworker(root, env, logDir.resolve("cora_coworker.log"), services.get(0));
+        if (coworker != null) {                                  // only when a 3B GGUF really is on disk: no Gemma file, no 3B file = no :8081 service, no error
+            services.add(coworker);
+        }
         return services;
     }
 
@@ -69,11 +76,57 @@ public final class CoraServiceConfig {
         if (gguf == null && root != null) {
             gguf = smallQwen(root);
         }
+        if (gguf == null && root != null) {
+            gguf = scanDisk(root, SMALL_QWEN, null);             // the manifest names no file: look in the directories it scans
+        }
         if (gguf == null) {
             return new Service("brain", BRAIN_PORT, List.of(), log, "no Qwen 3B / 4B GGUF (workers.brain.gguf_path or a listed text encoder)");
         }
         return new Service("brain", BRAIN_PORT, List.of(exe, "-m", gguf, "--alias", BRAIN_MODEL_NAME, "--port", String.valueOf(BRAIN_PORT),
                 "-ngl", "99", "-c", "4096"), log, null);
+    }
+
+    /** A 3B Qwen GGUF (never the brain's own file) served on :8081 with {@code --no-mmap -c 2048} as a light planner, or null when there is none. */
+    @Nullable
+    private static Service coworker(@Nullable JsonObject root, Map<String, String> env, Path log, Service brain) {
+        if (root == null || !brain.launchable()) {
+            return null;
+        }
+        String exe = brain.argv().get(0);
+        String brainGguf = brain.argv().get(2);
+        String gguf = firstExisting(env.get("CORA_COWORKER_GGUF"));
+        if (gguf == null) {
+            gguf = scanDisk(root, QWEN_3B, brainGguf);
+        }
+        if (gguf == null || gguf.equals(brainGguf)) {
+            return null;
+        }
+        return new Service("coworker", COWORKER_PORT, List.of(exe, "-m", gguf, "--alias", "qwen2.5-3b-coworker", "--port", String.valueOf(COWORKER_PORT),
+                "--no-mmap", "-c", "2048", "-ngl", "99"), log, null);
+    }
+
+    /** The first file in the manifest's scan directories (three levels deep) whose name matches, except {@code skip}. */
+    @Nullable
+    private static String scanDisk(JsonObject root, Pattern wanted, @Nullable String skip) {
+        if (!root.has("scan") || !root.get("scan").isJsonObject() || !root.getAsJsonObject("scan").has("dirs")) {
+            return null;
+        }
+        for (JsonElement dir : root.getAsJsonObject("scan").getAsJsonArray("dirs")) {
+            Path base = Path.of(dir.getAsString());
+            if (!Files.isDirectory(base)) {
+                continue;
+            }
+            try (var walk = Files.walk(base, 3)) {
+                var hit = walk.filter(f -> Files.isRegularFile(f) && wanted.matcher(f.toString()).matches() && !f.toString().equals(skip))
+                        .min(java.util.Comparator.<Path, Boolean>comparing(f -> !f.getFileName().toString().toLowerCase().contains("4b")).thenComparing(Path::toString));   // the 4B first, then by name: the same file every launch
+                if (hit.isPresent()) {
+                    return hit.get().toString();
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // an unreadable directory is skipped
+            }
+        }
+        return null;
     }
 
     private static Service voice(@Nullable JsonObject root, Map<String, String> env, Path log) {

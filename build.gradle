@@ -35,6 +35,7 @@ neoForge {
             systemProperty 'cora.services.autostart', 'false'     // headless tests never launch Cora's brain / voice
             systemProperty 'forge.cora.journal', 'off'            // and never write a session journal
             systemProperty 'forge.cora.voice', 'off'              // nor speak through a real voice server
+            systemProperty 'cora.remote.autostart', 'false'       // nor bind the live game's remote bridge port (tests start their own on a free port)
         }
 
         data {
