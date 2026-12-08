@@ -191,10 +191,10 @@ public final class CoraGameTests {
     public static void coraVoiceTogglesPerPlayer(GameTestHelper helper) {
         UUID a = UUID.randomUUID();
         UUID b = UUID.randomUUID();
-        helper.assertTrue(CoraMuleBridge.toggleVoice(a), "first /cora voice did not turn voice on");
-        helper.assertTrue(CoraMuleBridge.toggleVoice(b), "voice for one player affected another");
-        helper.assertTrue(!CoraMuleBridge.toggleVoice(a), "second /cora voice did not turn voice off");
-        helper.assertTrue(!CoraMuleBridge.toggleVoice(b), "voice state leaked between players");
+        helper.assertTrue(CoraMuleBridge.isVoiceOn(a) && CoraMuleBridge.isVoiceOn(b), "Cora must speak by default: a silent default is what made her seem broken");
+        helper.assertTrue(!CoraMuleBridge.toggleVoice(a), "first /cora voice did not turn voice off");
+        helper.assertTrue(CoraMuleBridge.isVoiceOn(b), "voice for one player affected another");
+        helper.assertTrue(CoraMuleBridge.toggleVoice(a) && CoraMuleBridge.isVoiceOn(a), "second /cora voice did not turn voice back on");
         helper.succeed();
     }
 
@@ -309,7 +309,7 @@ public final class CoraGameTests {
      * word are chat; a non-operator's {@code /cora note} is chat; an unknown action is NONE; an offline brain and a loading brain (HTTP 503)
      * produce named, friendly lines. No line is ever a raw error.
      */
-    @GameTest(template = "empty", timeoutTicks = 60)
+    @GameTest(template = "empty", timeoutTicks = 60, batch = "cora_batch_pipeline")
     public static void coraChatPipelineSurvivesMalformedModelJsonAndOfflineBrain(GameTestHelper helper) {
         var ctxWindow = new com.nkaralus.airship.cora.CoraContextWindow();
         CoraMuleBridge.setContextForTest(ctxWindow);
@@ -317,6 +317,7 @@ public final class CoraGameTests {
         String[] next = {""};
         int[] status = {200};
         boolean[] offline = {false};
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });     // voice is on by default: never reach the real :8085 from a test
         CoraMuleBridge.setBrainForTest(request -> {
             sent.add(request);
             if (offline[0]) {
@@ -347,7 +348,7 @@ public final class CoraGameTests {
                     helper.assertTrue(sent.size() == 1 && sent.get(0).contains("build a mast") && sent.get(0).contains("active_tasks"),
                             "the brain request lacks the line or the context window");
                     helper.assertTrue(build.has("[Cora] Raising the mast now."), "reply not shown cleanly: " + build.lines);
-                    helper.assertTrue(build.has("(Added task T1)"), "the spaced 'task add' action was not routed: " + build.lines);
+                    helper.assertTrue(build.has("[Cora Action] TASK_ADD: Added task T1"), "the spaced 'task add' action was not routed: " + build.lines);
                     helper.assertTrue(build.lines.stream().noneMatch(l -> l.contains("think") || l.contains("```") || l.contains("{")), "raw model text leaked: " + build.lines);
                     helper.assertTrue(ctxWindow.active_tasks.size() == 1 && ctxWindow.active_tasks.get(0).goal.contains("mast"), "task not recorded");
                     helper.assertTrue(ctxWindow.rolling_turns.size() == 1 && ctxWindow.rolling_turns.get(0).user.equals("build a mast"), "turn not recorded");
@@ -371,8 +372,13 @@ public final class CoraGameTests {
                     helper.assertTrue(run(helper, source.apply(status_), "cora status") == 1 && sent.size() == before + 1, "/cora status went to the brain");
                     helper.assertTrue(status_.has("[Cora]") && status_.has("Mood"), "/cora status said " + status_.lines);
                     helper.assertTrue(run(helper, source.apply(bare), "cora") == 1 && bare.has("Talk to me with /cora"), "bare /cora said " + bare.lines);
-                    helper.assertTrue(run(helper, source.apply(note), "cora note the starboard cannon jams") == 1 && sent.size() == before + 2
-                            && sent.get(before + 1).contains("note the starboard cannon jams"), "a non-operator's /cora note was not chat");
+                })
+                .thenExecuteAfter(2, () -> {                                  // one agent loop per player at a time: the follow turn has finished by now
+                    int before = sent.size();
+                    helper.assertTrue(run(helper, source.apply(note), "cora note the starboard cannon jams") == 1, "/cora note did not run");
+                    helper.assertTrue(sent.size() == before + 1 && sent.get(before).contains("note the starboard cannon jams"), "a non-operator's /cora note was not chat");
+                })
+                .thenExecuteAfter(2, () -> {
                     offline[0] = true;
                     run(helper, source.apply(down), "cora are you there");
                 })
@@ -386,6 +392,7 @@ public final class CoraGameTests {
                     helper.assertTrue(loading.has("Brain warming up on :8082"), "loading brain line: " + loading.lines);
                     CoraMuleBridge.setBrainForTest(null);
                     CoraMuleBridge.setContextForTest(null);
+                    com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest(null);
                 })
                 .thenSucceed();
     }
@@ -422,6 +429,256 @@ public final class CoraGameTests {
         helper.assertTrue(ptt.update(true, false) == com.nkaralus.airship.cora.PushToTalk.Edge.NONE && ptt.isHeld(), "releasing one of two bindings stopped");
         helper.assertTrue(ptt.update(false, false) == com.nkaralus.airship.cora.PushToTalk.Edge.STOP && !ptt.isHeld(), "releasing both did not stop");
         helper.assertTrue(E != null, "unreachable");
+        helper.succeed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ the agent loop: :8082 JSON -> tool -> chat -> voice
+
+    private static net.minecraft.server.level.ServerPlayer agentPlayer(GameTestHelper helper) {
+        @SuppressWarnings("removal")
+        var sp = helper.makeMockServerPlayerInLevel();                          // a real ServerPlayer, like the one a /cora player is
+        Vec3 at = helper.absoluteVec(new Vec3(8.5, 2.0, 8.5));
+        sp.moveTo(at.x, at.y, at.z, 0.0f, 0.0f);                                 // yaw 0 = looking south, level
+        return sp;
+    }
+
+    private static CommandSourceStack sourceFor(GameTestHelper helper, Capture cap, net.minecraft.server.level.ServerPlayer sp) {
+        return new CommandSourceStack(cap, sp.position(), net.minecraft.world.phys.Vec2.ZERO, helper.getLevel(), 0, "tester",
+                net.minecraft.network.chat.Component.literal("tester"), helper.getLevel().getServer(), sp);
+    }
+
+    private static java.util.concurrent.CompletableFuture<CoraMuleBridge.BrainResponse> brainSays(String frameJson) {
+        return java.util.concurrent.CompletableFuture.completedFuture(new CoraMuleBridge.BrainResponse(200, completion(frameJson)));
+    }
+
+    private static void resetAgentHooks() {
+        CoraMuleBridge.setBrainForTest(null);
+        CoraMuleBridge.setContextForTest(null);
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest(null);
+    }
+
+    /**
+     * :8082 answers a JSON tool frame; the loop must EXECUTE it (the block really appears in the world), log it as "[Cora Action]", show and SPEAK the
+     * reply (voice is on by default), and the request must carry the JSON schema that forces valid frames. This is the path that used to print text only.
+     */
+    @GameTest(template = "empty", timeoutTicks = 60, batch = "cora_batch_place")
+    public static void coraAgentLoopPlacesTheBlockTheBrainChoseAndSpeaksTheReply(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var ctxWindow = new com.nkaralus.airship.cora.CoraContextWindow();
+        CoraMuleBridge.setContextForTest(ctxWindow);
+        var sp = agentPlayer(helper);
+        BlockPos expected = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        helper.assertTrue(level.isEmptyBlock(expected), "the build target is not empty: " + level.getBlockState(expected));
+        List<String> sent = new java.util.ArrayList<>();
+        List<String> spoken = new java.util.ArrayList<>();
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> spoken.add(text));
+        CoraMuleBridge.setBrainForTest(request -> {
+            sent.add(request);
+            return brainSays("{\"thought\":\"build\",\"mood\":\"BUILDING_HYPED\",\"tool\":\"PLACE_BLOCK\",\"args\":{\"block_id\":\"minecraft:oak_planks\"},"
+                    + "\"reply\":\"Placed a plank.\",\"done\":true}");
+        });
+        Capture cap = new Capture();
+        run(helper, sourceFor(helper, cap, sp), "cora put a plank down");
+        helper.startSequence()
+                .thenExecuteAfter(3, () -> {
+                    try {
+                        helper.assertTrue(level.getBlockState(expected).is(Blocks.OAK_PLANKS), "the brain's PLACE_BLOCK did not put a block in the world: " + level.getBlockState(expected));
+                        helper.assertTrue(cap.has("[Cora Action] PLACE_BLOCK: Placed minecraft:oak_planks at"), "the executed action was not logged: " + cap.lines);
+                        helper.assertTrue(cap.has("[Cora] Placed a plank."), "the reply was not shown: " + cap.lines);
+                        helper.assertTrue(spoken.equals(List.of("Placed a plank.")), "the reply was not spoken exactly once: " + spoken);
+                        helper.assertTrue(sent.size() == 1 && sent.get(0).contains("\"json_schema\"") && sent.get(0).contains("\"PLACE_BLOCK\"")
+                                && sent.get(0).contains("WORLD_VIEW") && sent.get(0).contains("put a plank down"), "the request lacks the schema, the world view or the line");
+                        helper.assertTrue(ctxWindow.recent_actions.stream().anyMatch(a -> a.action_op.equals("PLACE_BLOCK")), "the action was not recorded in the context window");
+                    } finally {
+                        level.removeBlock(expected, false);
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** HELM_SET really sets the helm: cruise engages on the pilot's ship. */
+    @GameTest(template = "empty", timeoutTicks = 60, batch = "cora_batch_helm")
+    public static void coraAgentLoopSetsTheHelmFromTheBrainsFrame(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        BlockPos helm = helper.absolutePos(new BlockPos(24, 8, 28));
+        helper.assertTrue(com.nkaralus.airship.item.ShipKitItem.deploy(level, com.nkaralus.airship.item.ShipKitItem.ShipClass.FIGHTER, helm, net.minecraft.core.Direction.NORTH), "no room for the ship");
+        var ship = com.nkaralus.airship.ship.ShipLauncher.launch(level, helm, sp);
+        helper.assertTrue(ship != null && ship.isPilot(sp), "the player is not the pilot");
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });
+        CoraMuleBridge.setBrainForTest(request -> brainSays("{\"tool\":\"HELM_SET\",\"args\":{\"order\":\"cruise\"},\"reply\":\"Cruising.\",\"done\":true}"));
+        Capture cap = new Capture();
+        run(helper, sourceFor(helper, cap, sp), "cora set cruise");
+        helper.startSequence()
+                .thenExecuteAfter(3, () -> {
+                    try {
+                        helper.assertTrue(ship.isCruising(), "the brain's HELM_SET cruise did not engage cruise: " + cap.lines);
+                        helper.assertTrue(cap.has("[Cora Action] HELM_SET: Toggled Airship Cruise ON"), "the helm action was not logged: " + cap.lines);
+                    } finally {
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /**
+     * A multi-step turn: step 1 turns the ship (done=false), the loop sends the TOOL_RESULT back, step 2 answers DONE. The ship really turns, only the
+     * final reply is spoken, and exactly two brain requests are made.
+     */
+    @GameTest(template = "empty", timeoutTicks = 120, batch = "cora_batch_multistep")
+    public static void coraAgentLoopRunsAMultiStepTurnAndTheShipReallyTurns(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        BlockPos helm = helper.absolutePos(new BlockPos(24, 8, 28));
+        helper.assertTrue(com.nkaralus.airship.item.ShipKitItem.deploy(level, com.nkaralus.airship.item.ShipKitItem.ShipClass.FIGHTER, helm, net.minecraft.core.Direction.NORTH), "no room for the ship");
+        var ship = com.nkaralus.airship.ship.ShipLauncher.launch(level, helm, sp);
+        helper.assertTrue(ship != null && ship.isPilot(sp), "the player is not the pilot");
+        float startYaw = ship.getYRot();
+        List<String> sent = new java.util.ArrayList<>();
+        List<String> spoken = new java.util.ArrayList<>();
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> spoken.add(text));
+        CoraMuleBridge.setBrainForTest(request -> {
+            sent.add(request);
+            return sent.size() == 1
+                    ? brainSays("{\"tool\":\"HELM_SET\",\"args\":{\"order\":\"turn left\"},\"reply\":\"Turning to port.\",\"done\":false}")
+                    : brainSays("{\"tool\":\"DONE\",\"args\":{},\"reply\":\"All set, Captain.\",\"done\":true}");
+        });
+        Capture cap = new Capture();
+        run(helper, sourceFor(helper, cap, sp), "cora turn us left and tell me when you are done");
+        helper.startSequence()
+                .thenExecuteAfter(30, () -> {
+                    try {
+                        helper.assertTrue(sent.size() == 2, "expected two brain requests, got " + sent.size());
+                        helper.assertTrue(sent.get(1).contains("TOOL_RESULT: Turning Airship left"), "the tool result was not fed back to the brain");
+                        helper.assertTrue(ship.getYRot() < startYaw - 20.0f, "the ship did not turn left: yaw " + startYaw + " -> " + ship.getYRot());
+                        helper.assertTrue(spoken.equals(List.of("All set, Captain.")), "only the final reply should be spoken: " + spoken);
+                        helper.assertTrue(cap.has("[Cora Action] HELM_SET: Turning Airship left") && cap.has("[Cora] All set, Captain."), cap.lines.toString());
+                    } finally {
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** With :8082 down, an obvious command still happens (keyword fallback) and the offline line names the endpoint; chit-chat only gets the line. */
+    @GameTest(template = "empty", timeoutTicks = 60, batch = "cora_batch_offline")
+    public static void coraAgentLoopStillActsOnCommandsWhenTheBrainIsOffline(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        BlockPos expected = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });
+        CoraMuleBridge.setBrainForTest(request -> java.util.concurrent.CompletableFuture.failedFuture(new java.net.ConnectException("refused")));
+        Capture acted = new Capture();
+        Capture chat = new Capture();
+        run(helper, sourceFor(helper, acted, sp), "cora place oak planks");
+        helper.startSequence()
+                .thenExecuteAfter(3, () -> {
+                    helper.assertTrue(level.getBlockState(expected).is(Blocks.OAK_PLANKS), "the fallback did not place the block: " + acted.lines);
+                    helper.assertTrue(acted.has("Brain offline at 127.0.0.1:8082") && acted.has("[Cora Action] PLACE_BLOCK: Placed minecraft:oak_planks"), acted.lines.toString());
+                    level.removeBlock(expected, false);
+                    run(helper, sourceFor(helper, chat, sp), "cora tell me a story about dragons");
+                })
+                .thenExecuteAfter(3, () -> {
+                    try {
+                        helper.assertTrue(chat.has("Brain offline at 127.0.0.1:8082") && !chat.has("[Cora Action]"), "chit-chat must only get the offline line: " + chat.lines);
+                        helper.assertTrue(level.isEmptyBlock(expected), "chit-chat changed the world");
+                    } finally {
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** Prose, an unknown tool and a string for args never become an error or an action. */
+    @GameTest(template = "empty", timeoutTicks = 60, batch = "cora_batch_garbage")
+    public static void coraAgentLoopNeverTurnsGarbageIntoAnErrorOrAnAction(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        String[] answers = {"Sure thing, Captain.", "{\"tool\":\"LAUNCH_NUKES\",\"args\":\"boom\",\"reply\":\"No.\",\"done\":true}"};
+        int[] n = {0};
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });
+        CoraMuleBridge.setBrainForTest(request -> brainSays(answers[n[0]++ % answers.length]));
+        Capture prose = new Capture();
+        Capture unknown = new Capture();
+        run(helper, sourceFor(helper, prose, sp), "cora how is the weather");
+        helper.startSequence()
+                .thenExecuteAfter(3, () -> {
+                    helper.assertTrue(prose.has("[Cora] Sure thing, Captain.") && !prose.has("[Cora Action]"), "prose answer: " + prose.lines);
+                    run(helper, sourceFor(helper, unknown, sp), "cora do something dramatic");
+                })
+                .thenExecuteAfter(3, () -> {
+                    try {
+                        helper.assertTrue(unknown.has("[Cora] No.") && !unknown.has("[Cora Action]") && unknown.lines.stream().noneMatch(l -> l.contains("LAUNCH_NUKES")),
+                                "an unknown tool must become NONE: " + unknown.lines);
+                    } finally {
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** What the player literally typed wins over a careless model: a block they named, and coordinates they gave. */
+    @GameTest(template = "empty", timeoutTicks = 80, batch = "cora_batch_reconcile")
+    public static void coraAgentLoopHonoursTheBlockAndCoordinatesThePlayerNamed(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        BlockPos expected = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        helper.assertTrue(com.nkaralus.airship.cora.CoraCompanions.summon(sp).ok(), "could not wake the drone");
+        var drone = com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp);
+        helper.assertTrue(drone != null, "no drone");
+        Vec3 dest = helper.absoluteVec(new Vec3(12, 3, 12));
+        String coords = (int) dest.x + " " + (int) dest.y + " " + (int) dest.z;
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });
+        boolean[] move = {false};
+        CoraMuleBridge.setBrainForTest(request -> move[0]
+                ? brainSays("{\"tool\":\"MOVE_TO\",\"args\":{\"target\":\"player\"},\"reply\":\"Going.\",\"done\":true}")
+                : brainSays("{\"tool\":\"PLACE_BLOCK\",\"args\":{\"block_id\":\"minecraft:oak_planks\"},\"reply\":\"Building.\",\"done\":true}"));
+        Capture build = new Capture();
+        Capture go = new Capture();
+        run(helper, sourceFor(helper, build, sp), "cora build me a tower of glass");
+        helper.startSequence()
+                .thenExecuteAfter(3, () -> {
+                    helper.assertTrue(level.getBlockState(expected).is(Blocks.GLASS), "the player asked for glass but got " + level.getBlockState(expected) + ": " + build.lines);
+                    level.removeBlock(expected, false);
+                    move[0] = true;
+                    run(helper, sourceFor(helper, go, sp), "cora fly to " + coords);
+                })
+                .thenExecuteAfter(3, () -> {
+                    try {
+                        helper.assertTrue(go.has("[Cora Action] MOVE_TO: Flying to " + (int) dest.x + "," + (int) dest.y + "," + (int) dest.z), "MOVE_TO ignored the coordinates: " + go.lines);
+                        helper.assertTrue(drone.isOnErrand(), "the drone was not sent anywhere");
+                    } finally {
+                        drone.discard();
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** Tools that cannot succeed must say so: REPAIR_SHIP_HULL has no damage model, and PLACE_BLOCK builds against the face being looked at, never over a block. */
+    @GameTest(template = "empty")
+    public static void coraToolsAreHonestAboutWhatTheyCannotDo(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var sp = agentPlayer(helper);
+        String repair = com.nkaralus.airship.cora.CoraWorldExecutor.repairHull(null);
+        helper.assertTrue(repair.startsWith("Blocked:"), "REPAIR_SHIP_HULL claimed success with no ship: " + repair);
+        BlockPos stone = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        level.setBlock(stone, Blocks.STONE.defaultBlockState(), 3);
+        try {
+            BlockPos target = com.nkaralus.airship.cora.CoraWorldExecutor.placeTarget(sp, 8.0);
+            helper.assertTrue(target.equals(stone.north()), "PLACE_BLOCK should build against the face looking at the player, got " + target + " for stone at " + stone);
+            helper.assertTrue(com.nkaralus.airship.cora.CoraWorldExecutor.placeBlock(level, sp, stone, "minecraft:glass").startsWith("Blocked:"), "placing over a stone block must be refused");
+            helper.assertTrue(level.getBlockState(stone).is(Blocks.STONE), "the stone block was overwritten");
+            helper.assertTrue(com.nkaralus.airship.cora.CoraWorldExecutor.placeBlock(level, sp, stone.north(), "minecraft:not_a_block").startsWith("Blocked:"), "an unknown block must be refused");
+        } finally {
+            level.removeBlock(stone, false);
+        }
         helper.succeed();
     }
 }

@@ -82,7 +82,7 @@ public final class CoraMuleBridge {
     /** The last mood the brain chose (each player's own Cora also takes it when the reply arrives). */
     private static final CoraStateMachine COMPANION = new CoraStateMachine();
     /** Players who asked for spoken replies. */
-    private static final Set<UUID> VOICE_ON = ConcurrentHashMap.newKeySet();
+    private static final Set<UUID> VOICE_OFF = ConcurrentHashMap.newKeySet();
 
     /** What came back from the brain: an HTTP status and body. */
     public record BrainResponse(int status, String body) {}
@@ -202,7 +202,7 @@ public final class CoraMuleBridge {
 
     // ------------------------------------------------------------------------------------------------ a chat turn
 
-    /** Sends one turn to the brain and handles the reply on the server thread. Never throws into Brigadier. */
+    /** One turn of {@code /cora <text>}: the agent loop (brain -> tool -> chat log -> voice). Never throws into Brigadier. */
     public static int chat(CommandSourceStack src, String msg) {
         try {
             String text = msg.strip();
@@ -210,14 +210,8 @@ public final class CoraMuleBridge {
                 src.sendSuccess(() -> Component.literal(HELP), false);
                 return 1;
             }
-            boolean speak = VOICE_ON.contains(voiceKey(src));
             COMPANION.onEvent("cora_chat");
-            String request = buildRequest(text, context().toCompactJson());
-            MinecraftServer server = src.getServer();
-            brain.send(request).handle((resp, err) -> {
-                server.execute(() -> deliver(src, text, resp, err, speak));
-                return null;
-            });
+            CoraAgentLoop.start(src, text, isVoiceOn(voiceKey(src)));
             return 1;
         } catch (RuntimeException e) {
             AirshipMod.LOGGER.warn("/cora chat failed before reaching the brain", e);
@@ -226,41 +220,21 @@ public final class CoraMuleBridge {
         }
     }
 
-    private static void deliver(CommandSourceStack src, String userText, @Nullable BrainResponse resp, @Nullable Throwable err, boolean speak) {
+    /** The reply text of an OpenAI-style completion, or null when the body is not one. */
+    @Nullable
+    static String completionText(String httpBody) {
         try {
-            if (err != null || resp == null) {
-                src.sendSuccess(() -> Component.literal(offlineLine(brainWarmingUp(), err)), false);
-                return;
-            }
-            if (resp.status() == 503) {
-                src.sendSuccess(() -> Component.literal(offlineLine(true, null)), false);   // llama-server answers 503 while it loads the model
-                return;
-            }
-            if (resp.status() / 100 != 2) {
-                src.sendSuccess(() -> Component.literal("[Cora] My brain at " + BRAIN_HOST + " answered HTTP " + resp.status() + "."), false);
-                return;
-            }
-            Reply reply = parseReply(resp.body());
-            src.sendSuccess(() -> Component.literal("[Cora] " + reply.text()), false);
-            Player player = src.getEntity() instanceof Player p ? p : null;
-            CoraBotEntity drone = player == null ? null : CoraCompanions.findDrone(player.level(), player);
-            CoraContextWindow ctx = context();
-            String result = CoraActionRouter.routeAction(reply.actionOp(), reply.payload(), drone, ctx, player);
-            if (!"NONE".equals(reply.actionOp())) {
-                src.sendSuccess(() -> Component.literal("[Cora] (" + result + ")"), false);
-            }
-            ctx.recordTurn(userText, reply.text());
-            saveContext(ctx);
-            if (player != null) {
-                showMood(player, CoraActionRouter.normalizeMood(reply.mood()));
-            }
-            if (speak) {
-                postVoice(reply);
-            }
+            JsonObject root = JsonParser.parseString(httpBody).getAsJsonObject();
+            JsonObject message = root.getAsJsonArray("choices").get(0).getAsJsonObject().getAsJsonObject("message");
+            JsonElement c = message.get("content");
+            return c == null || c.isJsonNull() ? "" : c.getAsString();
         } catch (RuntimeException e) {
-            AirshipMod.LOGGER.warn("/cora could not handle the brain's reply", e);
-            src.sendFailure(Component.literal("[Cora] I lost my train of thought (" + e.getClass().getSimpleName() + "); details are in the log."));
+            return null;
         }
+    }
+
+    static Brain brainTransport() {
+        return brain;
     }
 
     /** The chat line for a brain that did not answer. */
@@ -275,7 +249,7 @@ public final class CoraMuleBridge {
         return "[Cora] Brain offline at " + BRAIN_HOST + " (" + why + "). Restart Minecraft to launch it, or run start_vram.ps1 -Mode brain.";
     }
 
-    private static boolean brainWarmingUp() {
+    static boolean brainWarmingUp() {
         CoraServiceLauncher launcher = CoraServiceLauncher.instance();
         return launcher != null && launcher.isStarting("brain");
     }
@@ -325,11 +299,8 @@ public final class CoraMuleBridge {
         return parseSlot(content);
     }
 
-    /**
-     * Turns model text into a {@link Reply}: strips {@code <think>} blocks and code fences, takes the outermost {@code {...}} (lenient JSON), and
-     * normalizes mood and action. Prose without JSON becomes the reply as it is; an empty answer gets a short fallback line.
-     */
-    public static Reply parseSlot(String content) {
+    /** Model text without {@code <think>} blocks (closed, or cut off at the start) and code fences, trimmed. */
+    static String cleanModelText(@Nullable String content) {
         String text = content == null ? "" : content;
         text = THINK_BLOCK.matcher(text).replaceAll("");
         if (text.contains("</think>")) {
@@ -340,7 +311,34 @@ public final class CoraMuleBridge {
         if (fence.find()) {
             text = fence.group(1);
         }
-        text = text.strip();
+        return text.strip();
+    }
+
+    /** The outermost {@code {...}} of cleaned model text as lenient JSON (single quotes, trailing commas, unquoted keys), or null when there is none. */
+    @Nullable
+    static JsonObject firstJsonObject(String text) {
+        int open = text.indexOf('{');
+        int close = text.lastIndexOf('}');
+        if (open < 0 || close <= open) {
+            return null;
+        }
+        try {
+            String candidate = TRAILING_COMMA.matcher(text.substring(open, close + 1)).replaceAll("$1");
+            JsonReader reader = new JsonReader(new StringReader(candidate));
+            reader.setLenient(true);
+            JsonElement parsed = JsonParser.parseReader(reader);
+            return parsed.isJsonObject() ? parsed.getAsJsonObject() : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Turns model text into a {@link Reply}: strips {@code <think>} blocks and code fences, takes the outermost {@code {...}} (lenient JSON), and
+     * normalizes mood and action. Prose without JSON becomes the reply as it is; an empty answer gets a short fallback line.
+     */
+    public static Reply parseSlot(String content) {
+        String text = cleanModelText(content);
         if (text.isEmpty()) {
             return Reply.plain("I was still thinking; ask me again.", CoraStateMachine.Mood.FOCUSED_SCAN);
         }
@@ -413,7 +411,7 @@ public final class CoraMuleBridge {
         return result.ok() ? 1 : 0;
     }
 
-    private static void showMood(Player player, CoraStateMachine.Mood mood) {
+    static void showMood(Player player, CoraStateMachine.Mood mood) {
         CoraBotEntity drone = CoraCompanions.findDrone(player.level(), player);
         if (drone != null) {
             drone.getState().setMood(mood, 80);
@@ -443,7 +441,7 @@ public final class CoraMuleBridge {
         return context;
     }
 
-    private static void saveContext(CoraContextWindow ctx) {
+    static void saveContext(CoraContextWindow ctx) {
         Path path = contextPath;
         if (path == null) {
             return;
@@ -480,20 +478,18 @@ public final class CoraMuleBridge {
         return entity != null ? entity.getUUID() : new UUID(0L, 0L);
     }
 
-    /** Flips spoken replies for one player; returns the new state. */
-    public static boolean toggleVoice(UUID player) {
-        if (VOICE_ON.remove(player)) {
-            return false;
-        }
-        VOICE_ON.add(player);
-        return true;
+    /** Whether Cora speaks her replies aloud to this player: ON unless they turned it off with /cora voice. */
+    public static boolean isVoiceOn(UUID player) {
+        return !VOICE_OFF.contains(player);
     }
 
-    private static void postVoice(Reply reply) {
-        JsonObject body = new JsonObject();
-        body.addProperty("text", reply.text());
-        body.addProperty("mood", reply.mood());
-        post(VOICE_SPEAK_URL, body.toString(), Duration.ofSeconds(30));
+    /** Flips spoken replies for one player; returns the new state (true = she speaks). */
+    public static boolean toggleVoice(UUID player) {
+        if (VOICE_OFF.remove(player)) {
+            return true;
+        }
+        VOICE_OFF.add(player);
+        return false;
     }
 
     // ------------------------------------------------------------------------------------------------ ideas

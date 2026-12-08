@@ -22,6 +22,7 @@ import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
@@ -41,6 +42,8 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+
+import net.neoforged.neoforge.common.util.FakePlayer;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
@@ -118,6 +121,10 @@ public class AirshipEntity extends Entity {
     private int lastForwardTick = -100;
     private float turnInput;
     private int lastTurnTick = -100;
+    /** A timed helm order (Cora's HELM_SET): used while no key order is fresh, until {@link #autoUntilTick}. */
+    private float autoForward;
+    private float autoTurn;
+    private int autoUntilTick = -1;
     private boolean dismountAllowed;
     private final Map<UUID, Vec3> seats = new LinkedHashMap<>();
 
@@ -477,6 +484,13 @@ public class AirshipEntity extends Entity {
         return getPilot();
     }
 
+    /** Holds a helm order for {@code ticks} (turn: +1 left, -1 right; forward: +1 / -1) while the pilot is at the wheel; 0 ticks cancels it. */
+    public void orderAuto(float forward, float turn, int ticks) {
+        this.autoForward = Math.max(-1.0f, Math.min(1.0f, forward));
+        this.autoTurn = Math.max(-1.0f, Math.min(1.0f, turn));
+        this.autoUntilTick = ticks <= 0 ? -1 : tickCount + ticks;
+    }
+
     public void setPilotInput(float forward, float turn) {
         this.forwardInput = Math.max(-1.0f, Math.min(1.0f, forward));
         this.lastForwardTick = tickCount;
@@ -559,11 +573,12 @@ public class AirshipEntity extends Entity {
             Player pilot = getPilot();
 
             if (pilot != null) {
-                float rawTurn = (tickCount - lastTurnTick <= ORDER_FRESH_TICKS) ? turnInput : pilot.xxa;
+                boolean auto = tickCount < autoUntilTick;
+                float rawTurn = (tickCount - lastTurnTick <= ORDER_FRESH_TICKS) ? turnInput : (auto ? autoTurn : pilot.xxa);
                 float turn = -rawTurn * tier.turnDegreesPerTick();   // left input (xxa > 0) turns left = yaw decreases
                 setYRot(getYRot() + turn);
 
-                double drive = (tickCount - lastForwardTick <= ORDER_FRESH_TICKS) ? forwardInput : pilot.zza;
+                double drive = (tickCount - lastForwardTick <= ORDER_FRESH_TICKS) ? forwardInput : (auto ? autoForward : pilot.zza);
                 if (drive < 0 && isCruising()) {
                     entityData.set(DATA_CRUISE, false);                // S brakes and cancels the standing cruise order
                 }
@@ -673,7 +688,10 @@ public class AirshipEntity extends Entity {
     // ------------------------------------------------------------------------------------------------ the moving deck
 
     /** Where an entity ends up after being resolved against the hull (hull-local), and whether it is standing on something. */
-    private record Footing(double x, double y, double z, boolean standing) {}
+    private record Footing(double x, double y, double z, boolean standing, boolean deckBelow) {}
+
+    /** How far above a deck an airborne entity (a jump, a creative hover) is still carried along with the ship. */
+    private static final double AIRBORNE_CARRY_REACH = 2.5;
 
     /**
      * Resolves an entity (hull-local feet position) against the hull's collision boxes: walls push it out sideways, and the highest floor box within
@@ -682,14 +700,16 @@ public class AirshipEntity extends Entity {
     private Footing resolveFooting(double lx, double ly, double lz, double halfWidth, double height) {
         Grid g = grid;
         double surface = Double.NaN;
+        double deckBelow = Double.NaN;
         for (int pass = 0; pass < 2; pass++) {                           // a second pass re-checks after a push-out
             int x0 = Mth.floor(lx - halfWidth + 0.5);
             int x1 = Mth.floor(lx + halfWidth + 0.5);
             int z0 = Mth.floor(lz - halfWidth + 0.5);
             int z1 = Mth.floor(lz + halfWidth + 0.5);
-            int y0 = Mth.floor(ly) - 2;
+            int y0 = Mth.floor(ly - AIRBORNE_CARRY_REACH);
             int y1 = Mth.floor(ly + height);
             surface = Double.NaN;
+            deckBelow = Double.NaN;
             for (int ix = x0; ix <= x1; ix++) {
                 for (int iz = z0; iz <= z1; iz++) {
                     for (int iy = y0; iy <= y1; iy++) {
@@ -706,6 +726,9 @@ public class AirshipEntity extends Entity {
                             double bottom = iy + box.minY;
                             if (lx + halfWidth <= minX || lx - halfWidth >= maxX || lz + halfWidth <= minZ || lz - halfWidth >= maxZ) {
                                 continue;                                  // not under or beside the feet
+                            }
+                            if (top <= ly + STEP_HEIGHT && top >= ly - AIRBORNE_CARRY_REACH && Double.isNaN(deckBelow)) {
+                                deckBelow = top;                           // some deck lies under the feet (an airborne entity is still over the ship)
                             }
                             if (top <= ly + STEP_HEIGHT && top >= ly - 0.6 && bottom < ly + height) {
                                 if (Double.isNaN(surface) || top > surface) {
@@ -733,9 +756,18 @@ public class AirshipEntity extends Entity {
             }
         }
         if (Double.isNaN(surface) || ly > surface + 0.35) {
-            return new Footing(lx, ly, lz, false);
+            return new Footing(lx, ly, lz, false, !Double.isNaN(deckBelow));
         }
-        return new Footing(lx, surface, lz, true);
+        return new Footing(lx, surface, lz, true, true);
+    }
+
+    /**
+     * A real player's own client moves them (vanilla trusts the client's position and only checks it against the WORLD), and the client carries them
+     * with the ship itself (see {@link #carryLocalPlayer}). If the server also moved them they would fight every tick and rubber-band. Fake players
+     * (Cora's actuator) and everything that is not a connected player are carried here.
+     */
+    private static boolean isClientDriven(Entity entity) {
+        return entity instanceof ServerPlayer && !(entity instanceof FakePlayer);
     }
 
     /** Moves every living entity standing on or walking the deck along with the ship (position and turn), keeps it on the floor and out of the walls. */
@@ -747,8 +779,24 @@ public class AirshipEntity extends Entity {
         double r = g.radius + 1.0;
         AABB box = new AABB(prevPos.x - r, prevPos.y + g.minY - 3.0, prevPos.z - r, prevPos.x + r, prevPos.y + g.maxY + 3.0, prevPos.z + r);
         List<Entity> nearby = level().getEntities(this, box, e -> e instanceof LivingEntity && !e.isPassenger() && !e.isSpectator());
-        if (nearby.isEmpty()) {
-            return;
+        for (Entity entity : nearby) {
+            if (!isClientDriven(entity)) {
+                carryEntity(entity, prevPos, prevYaw);
+            }
+        }
+    }
+
+    /**
+     * Carries one entity from the ship's previous pose to its current one: standing entities are snapped to the top of the deck under their feet (and
+     * counted as on the ground), entities inside a wall are pushed out, and both turn and move with the hull. Entities in the air above the deck
+     * (a jump) keep their place on the hull. Used by the server for mobs and by the client for the local player: the same maths on both sides.
+     *
+     * @return true when the entity was moved
+     */
+    public boolean carryEntity(Entity entity, Vec3 prevPos, float prevYaw) {
+        Grid g = grid();
+        if (g.voxels.isEmpty()) {
+            return false;
         }
         double a0 = Math.toRadians(prevYaw);
         double cos0 = Math.cos(a0);
@@ -758,35 +806,87 @@ public class AirshipEntity extends Entity {
         double sin1 = Math.sin(a1);
         float yawDelta = getYRot() - prevYaw;
 
-        for (Entity entity : nearby) {
-            double rx = entity.getX() - prevPos.x;
-            double rz = entity.getZ() - prevPos.z;
-            double lx = rx * cos0 + rz * sin0;                           // hull-local, in the pose of the previous tick
-            double lz = -rx * sin0 + rz * cos0;
-            double ly = entity.getY() - prevPos.y;
-            Footing footing = resolveFooting(lx, ly, lz, entity.getBbWidth() / 2.0, entity.getBbHeight());
-            boolean onDeck = footing.standing() && entity.getDeltaMovement().y <= 0.05;
-            boolean insideWall = footing.x() != lx || footing.z() != lz;
-            if (!onDeck && !insideWall) {
-                continue;
+        double rx = entity.getX() - prevPos.x;
+        double rz = entity.getZ() - prevPos.z;
+        double lx = rx * cos0 + rz * sin0;                               // hull-local, in the pose of the previous tick
+        double lz = -rx * sin0 + rz * cos0;
+        double ly = entity.getY() - prevPos.y;
+        Footing footing = resolveFooting(lx, ly, lz, entity.getBbWidth() / 2.0, entity.getBbHeight());
+        boolean onDeck = footing.standing() && entity.getDeltaMovement().y <= 0.05;
+        boolean overDeck = !onDeck && footing.deckBelow() && !entity.isNoGravity() && !(entity instanceof Player p && p.getAbilities().flying);
+        boolean insideWall = footing.x() != lx || footing.z() != lz;
+        if (!onDeck && !overDeck && !insideWall) {
+            return false;
+        }
+        double nx = getX() + footing.x() * cos1 - footing.z() * sin1;
+        double nz = getZ() + footing.x() * sin1 + footing.z() * cos1;
+        double ny = onDeck ? getY() + footing.y() : entity.getY() + (getY() - prevPos.y);
+        entity.setPos(nx, ny, nz);
+        if (yawDelta != 0.0f) {
+            entity.setYRot(entity.getYRot() + yawDelta);
+            entity.yRotO += yawDelta;                                    // no smear between ticks
+            entity.setYHeadRot(entity.getYHeadRot() + yawDelta);
+        }
+        if (onDeck) {
+            Vec3 motion = entity.getDeltaMovement();
+            if (motion.y < 0.0) {
+                entity.setDeltaMovement(motion.x, 0.0, motion.z);        // standing on the deck: gravity must not build up and drop them through it
             }
-            double nx = getX() + footing.x() * cos1 - footing.z() * sin1;
-            double nz = getZ() + footing.x() * sin1 + footing.z() * cos1;
-            double ny = onDeck ? getY() + footing.y() : entity.getY() + (getY() - prevPos.y);
-            entity.setPos(nx, ny, nz);
-            if (yawDelta != 0.0f) {
-                entity.setYRot(entity.getYRot() + yawDelta);
-            }
-            if (onDeck) {
-                Vec3 motion = entity.getDeltaMovement();
-                if (motion.y < 0.0) {
-                    entity.setDeltaMovement(motion.x, 0.0, motion.z);   // standing on the deck: gravity must not build up and drop them through it
-                }
-                entity.setOnGround(true);
-                entity.resetFallDistance();
-            }
+            entity.setOnGround(true);
+            entity.resetFallDistance();
+        }
+        if (!level().isClientSide) {
             entity.hurtMarked = true;
         }
+        return true;
+    }
+
+    // ------------------------------------------------------------------------------------------------ the deck on the client
+
+    /** The ship's pose the last time it carried the local player, and when (client game time). */
+    @Nullable
+    private Vec3 carryRefPos;
+    private float carryRefYaw;
+    private long carryRefTick = Long.MIN_VALUE / 2;
+
+    /**
+     * CLIENT side, once per client tick for the local player (see ClientDeck): carries the player by how far this ship moved and turned since the last
+     * tick and holds them on the deck. A ship that was not carrying anybody last tick has no reference pose, so the first tick only settles the player.
+     */
+    public boolean carryLocalPlayer(Player player) {
+        long now = level().getGameTime();
+        Vec3 cur = position();
+        float curYaw = getYRot();
+        boolean fresh = carryRefPos != null && now > carryRefTick && now - carryRefTick <= 2;
+        Vec3 prev = fresh ? carryRefPos : cur;
+        float prevYaw = fresh ? carryRefYaw : curYaw;
+        carryRefPos = cur;
+        carryRefYaw = curYaw;
+        carryRefTick = now;
+        return carryEntity(player, prev, prevYaw);
+    }
+
+    /**
+     * CLIENT side, every tick while the local player is still RIDING this ship: keeps the reference pose current, so the first tick after they step off
+     * the Helm carries them by that tick's ship movement (up to a block at full speed) instead of leaving them behind.
+     */
+    public void refreshCarryReference() {
+        carryRefPos = position();
+        carryRefYaw = getYRot();
+        carryRefTick = level().getGameTime();
+    }
+
+    /** Whether a player's feet are within the ship's hull footprint, close enough to be over its deck (the client uses it to pick the ship to carry them). */
+    public boolean isOverDeck(Entity entity) {
+        Grid g = grid();
+        if (g.voxels.isEmpty()) {
+            return false;
+        }
+        double r = g.radius + 1.0;
+        double dx = entity.getX() - getX();
+        double dz = entity.getZ() - getZ();
+        double dy = entity.getY() - getY();
+        return dx * dx + dz * dz <= r * r && dy >= g.minY - 3.0 && dy <= g.maxY + 3.0;
     }
 
     // ------------------------------------------------------------------------------------------------ orders

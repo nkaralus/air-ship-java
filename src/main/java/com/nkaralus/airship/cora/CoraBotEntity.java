@@ -39,6 +39,12 @@ public class CoraBotEntity extends Mob {
     /** The owner when they are not in the level's player list (GameTest mock players); the UUID is the saved truth. */
     private WeakReference<Player> ownerRef = new WeakReference<>(null);
     private float orbitPhase;
+    /** A place she was sent to (MOVE_TO): she flies there, hovers for {@link #goalHoldTicks}, then goes back to circling her owner. */
+    @Nullable
+    private Vec3 goal;
+    private int goalHoldTicks;
+    /** Blocks per tick when flying to a goal. */
+    public static final double GOAL_SPEED = 0.45;
 
     public CoraBotEntity(EntityType<? extends CoraBotEntity> type, Level level) {
         super(type, level);
@@ -97,6 +103,16 @@ public class CoraBotEntity extends Mob {
 
     // ------------------------------------------------------------------------------------------------ mood
 
+    /** Sends her to a point (MOVE_TO): she flies there, hovers for {@code holdTicks}, then resumes following her owner. */
+    public void flyTo(Vec3 target, int holdTicks) {
+        this.goal = target;
+        this.goalHoldTicks = Math.max(1, holdTicks);
+    }
+
+    public boolean isOnErrand() {
+        return goal != null;
+    }
+
     public CoraStateMachine getState() {
         return state;
     }
@@ -119,6 +135,20 @@ public class CoraBotEntity extends Mob {
         state.tick();
         if (entityData.get(DATA_MOOD) != state.getMood().ordinal()) {
             entityData.set(DATA_MOOD, state.getMood().ordinal());
+        }
+        if (goal != null) {
+            Vec3 here = position();
+            double dist = here.distanceTo(goal);
+            if (dist > GOAL_SPEED) {
+                Vec3 next = here.add(goal.subtract(here).scale(GOAL_SPEED / dist));
+                setPos(next.x, next.y, next.z);
+            } else {
+                setPos(goal.x, goal.y, goal.z);
+                if (--goalHoldTicks <= 0) {
+                    goal = null;                                       // her errand is over: back to her owner
+                }
+            }
+            return;
         }
         Player owner = getOwner();
         if (owner == null) {

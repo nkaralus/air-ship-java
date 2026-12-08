@@ -1151,4 +1151,123 @@ public class AirshipGameTests {
                 .thenExecuteAfter(10, () -> helper.assertTrue(ship.getY() == y[0], "the ship drifted after the hold came back on"))
                 .thenSucceed();
     }
+
+    // ------------------------------------------------------------------------------------------------ walking on a flying ship
+
+    /** A hull-local position (x, y above the ship origin, z) of a world point, in the pose the ship had at {@code shipPos} / {@code yaw}. */
+    private static Vec3 hullLocal(Vec3 world, Vec3 shipPos, float yaw) {
+        double a = Math.toRadians(yaw);
+        double rx = world.x - shipPos.x;
+        double rz = world.z - shipPos.z;
+        return new Vec3(rx * Math.cos(a) + rz * Math.sin(a), world.y - shipPos.y, -rx * Math.sin(a) + rz * Math.cos(a));
+    }
+
+    /** A real (connected) ServerPlayer, the kind whose own client moves them, seated at the Helm of a freshly launched Fighter. */
+    @SuppressWarnings("removal")
+    private static net.minecraft.server.level.ServerPlayer realPilotOnAShip(GameTestHelper helper, AirshipEntity[] shipOut) {
+        var sp = helper.makeMockServerPlayerInLevel();
+        BlockPos helm = helper.absolutePos(new BlockPos(24, 8, 40));
+        helper.assertTrue(ShipKitItem.deploy(helper.getLevel(), ShipClass.FIGHTER, helm, Direction.NORTH), "no room for the ship");
+        var ship = com.nkaralus.airship.ship.ShipLauncher.launch(helper.getLevel(), helm, sp);
+        helper.assertTrue(ship != null && ship.isPilot(sp), "the player is not the pilot");
+        shipOut[0] = ship;
+        return sp;
+    }
+
+    /**
+     * The reported bug: step off the Helm of a ship that is underway and you fall through the deck. The player's CLIENT does the walking, so this plays the
+     * client: every tick vanilla gravity pulls the player into the deck, then ClientDeck's carry (carryLocalPlayer) runs. They must stay on the ground on
+     * top of the deck, in the same place on the hull, while the ship really moves under them, and the server must not move them as well.
+     */
+    @GameTest(template = EMPTY, timeoutTicks = 200)
+    public static void aDismountedPlayerStaysOnTheDeckOfAFlyingShipAndMovesWithIt(GameTestHelper helper) {
+        AirshipEntity[] holder = new AirshipEntity[1];
+        var sp = realPilotOnAShip(helper, holder);
+        AirshipEntity ship = holder[0];
+        ship.setDeltaMovement(0.0, 0.0, -0.8);                              // underway, nobody at the wheel after this: it coasts about five blocks
+        ship.refreshCarryReference();                                       // ClientDeck does this every tick while the player rides
+        helper.assertTrue(order(sp, ShipCommand.LEAVE_HELM), "Exit Helm did nothing");
+        helper.assertTrue(!sp.isPassenger(), "the pilot is still in the seat");
+        Vec3 startShip = ship.position();
+        Vec3 expectedLocal = new Vec3(0.0, 0.05, 1.0);                       // one block behind the Helm
+        helper.startSequence()
+                .thenExecuteFor(30, () -> {
+                    ship.carryLocalPlayer(sp);                               // what ClientDeck does after the player's own movement, every client tick
+                    Vec3 local = hullLocal(sp.position(), ship.position(), ship.getYRot());
+                    String state = "tick " + ship.tickCount + ": player " + sp.position() + " ship " + ship.position() + " local " + local
+                            + " onGround " + sp.onGround() + " delta " + sp.getDeltaMovement() + " passenger " + sp.isPassenger();
+                    helper.assertTrue(sp.onGround(), "the player is not on the ground at " + state);
+                    helper.assertTrue(Math.abs(local.y) < 0.06, "the player fell through or floats: " + state);
+                    helper.assertTrue(Math.abs(local.x - expectedLocal.x) < 0.1 && Math.abs(local.z - expectedLocal.z) < 0.1,
+                            "the player slid on the hull to " + local + " (expected about " + expectedLocal + ") at tick " + ship.tickCount);
+                    helper.assertTrue(sp.getDeltaMovement().y == 0.0, "gravity piled up under the player: " + sp.getDeltaMovement().y);
+                    sp.setDeltaMovement(sp.getDeltaMovement().add(0.0, -0.08, 0.0));      // the client's next gravity step pulls them into the deck again
+                    sp.setPos(sp.getX(), sp.getY() + sp.getDeltaMovement().y, sp.getZ());
+                })
+                .thenExecute(() -> helper.assertTrue(ship.position().distanceTo(startShip) > 2.0, "the ship barely moved: " + ship.position().distanceTo(startShip) + " blocks"))
+                .thenSucceed();
+    }
+
+    /**
+     * The same maths on both sides, and the server leaves real players alone: a ServerPlayer is not carried by the server (their client does it, and a
+     * server that also moved them would rubber-band them every tick), while carryEntity keeps a standing entity on the deck, turns and moves it with the
+     * hull, pushes it out of a cabin wall and carries it while it jumps over the deck.
+     */
+    @GameTest(template = EMPTY, timeoutTicks = 100)
+    public static void theServerLeavesRealPlayersToTheirClientAndTheCarryKeepsThemOnTheHull(GameTestHelper helper) {
+        AirshipEntity[] holder = new AirshipEntity[1];
+        var sp = realPilotOnAShip(helper, holder);
+        AirshipEntity ship = holder[0];
+        order(sp, ShipCommand.LEAVE_HELM);
+        ship.setDeltaMovement(0.0, 0.0, -0.5);
+        Vec3[] before = {null};
+        helper.startSequence()
+                .thenIdle(1)
+                .thenExecute(() -> before[0] = sp.position())
+                .thenIdle(4)
+                .thenExecute(() -> {
+                    helper.assertTrue(ship.position().z < sp.getZ() + 5.0 && ship.getDeltaMovement().horizontalDistance() > 0.0, "the ship is not moving");
+                    helper.assertTrue(sp.position().equals(before[0]), "the SERVER moved a real player (" + before[0] + " -> " + sp.position() + "): it would fight their client");
+                    ship.setDeltaMovement(Vec3.ZERO);
+                })
+                .thenExecute(() -> {
+                    // 1. standing: the ship moves 0.6 / 0.3 / -0.9 and turns 30 degrees while gravity has pulled the player 0.2 into the deck
+                    Vec3 spot = localToWorld(ship, 0.0, 0.05, 1.0);
+                    sp.setPos(spot.x, spot.y, spot.z);
+                    sp.setYRot(10.0f);
+                    Vec3 prev = ship.position();
+                    float prevYaw = ship.getYRot();
+                    Vec3 localBefore = hullLocal(sp.position(), prev, prevYaw);
+                    ship.setPos(prev.add(0.6, 0.3, -0.9));
+                    ship.setYRot(prevYaw + 30.0f);
+                    sp.setPos(sp.getX(), sp.getY() - 0.2, sp.getZ());
+                    sp.setDeltaMovement(0.0, -0.3, 0.0);
+                    helper.assertTrue(ship.carryEntity(sp, prev, prevYaw), "a standing player was not carried");
+                    Vec3 localAfter = hullLocal(sp.position(), ship.position(), ship.getYRot());
+                    helper.assertTrue(sp.onGround() && Math.abs(localAfter.y) < 1.0e-6, "not snapped onto the deck: " + localAfter);
+                    helper.assertTrue(Math.abs(localAfter.x - localBefore.x) < 0.02 && Math.abs(localAfter.z - localBefore.z) < 0.02, "slid on the hull: " + localBefore + " -> " + localAfter);
+                    helper.assertTrue(Math.abs(sp.getYRot() - 40.0f) < 0.01f, "the player did not turn with the ship: yaw " + sp.getYRot());
+                    helper.assertTrue(sp.getDeltaMovement().y == 0.0, "downward speed was not cancelled");
+
+                    // 2. a cabin wall (a full log at hull-local 3, 0, -1): a player pushed into it is moved out, not through it
+                    ship.setYRot(0.0f);
+                    Vec3 wallSpot = localToWorld(ship, 2.8, 0.0, -1.0);
+                    sp.setPos(wallSpot.x, wallSpot.y, wallSpot.z);
+                    sp.setDeltaMovement(Vec3.ZERO);
+                    helper.assertTrue(ship.carryEntity(sp, ship.position(), 0.0f), "a player inside a wall was not pushed out");
+                    Vec3 pushed = hullLocal(sp.position(), ship.position(), 0.0f);
+                    helper.assertTrue(pushed.x + sp.getBbWidth() / 2.0 <= 2.5 + 0.01, "the player is still inside the wall: hull x " + pushed.x);
+
+                    // 3. a jump: a metre over the deck and rising, the player keeps their place on the hull while the ship moves
+                    Vec3 air = localToWorld(ship, 0.0, 1.2, 1.0);
+                    sp.setPos(air.x, air.y, air.z);
+                    sp.setDeltaMovement(0.0, 0.3, 0.0);
+                    Vec3 p0 = ship.position();
+                    ship.setPos(p0.add(0.5, 0.0, -0.8));
+                    helper.assertTrue(ship.carryEntity(sp, p0, 0.0f), "a jumping player was left behind by the ship");
+                    helper.assertTrue(Math.abs(sp.getX() - (air.x + 0.5)) < 0.02 && Math.abs(sp.getZ() - (air.z - 0.8)) < 0.02, "the jumping player did not move with the ship: " + sp.position());
+                    helper.assertTrue(sp.getDeltaMovement().y == 0.3, "a jump was cut short");
+                })
+                .thenSucceed();
+    }
 }
