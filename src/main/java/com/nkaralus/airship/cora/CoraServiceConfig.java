@@ -96,7 +96,8 @@ public final class CoraServiceConfig {
         String brainGguf = brain.argv().get(2);
         String gemma = firstExisting(env.get("CORA_COWORKER_GGUF"), str(root, "workers", "eyes", "gguf_path"));
         if (gemma != null && !gemma.equals(brainGguf)) {                      // the manifest's :8081 model (Gemma 4 E2B): planner and teacher, no system role (the loop folds it)
-            List<String> argv = new ArrayList<>(List.of(exe, "-m", gemma, "--alias", "gemma-coworker", "--port", String.valueOf(COWORKER_PORT), "--no-mmap", "-c", "2048", "-ngl", "99"));
+            List<String> argv = new ArrayList<>(List.of(exe, "-m", gemma, "--alias", "gemma-coworker", "--port", String.valueOf(COWORKER_PORT), "-c", "2048", "-ngl", "99"));
+            argv.addAll(loadModeArgs(exe));
             String mmproj = firstExisting(str(root, "workers", "eyes", "mmproj_path"));
             if (mmproj != null) {
                 argv.addAll(List.of("--mmproj", mmproj));                       // with the vision projector Gemma can also read screenshots
@@ -110,8 +111,24 @@ public final class CoraServiceConfig {
         if (gguf == null || gguf.equals(brainGguf)) {
             return null;
         }
-        return new Service("coworker", COWORKER_PORT, List.of(exe, "-m", gguf, "--alias", "qwen2.5-3b-coworker", "--port", String.valueOf(COWORKER_PORT),
-                "--no-mmap", "-c", "2048", "-ngl", "99"), log, null);
+        List<String> argv = new ArrayList<>(List.of(exe, "-m", gguf, "--alias", "qwen2.5-3b-coworker", "--port", String.valueOf(COWORKER_PORT), "-c", "2048", "-ngl", "99"));
+        argv.addAll(loadModeArgs(exe));
+        return new Service("coworker", COWORKER_PORT, argv, log, null);
+    }
+
+    /** "No mmap" for THIS llama-server build: {@code --no-mmap} on older builds, {@code -lm none} on newer ones (which reject --no-mmap and exit during startup). */
+    static List<String> loadModeArgs(String exe) {
+        try {
+            Process p = new ProcessBuilder(exe, "--help").redirectErrorStream(true).start();
+            String help = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS);
+            if (help.contains("--no-mmap")) {
+                return List.of("--no-mmap");
+            }
+            return help.contains("--load-mode") ? List.of("-lm", "none") : List.of();
+        } catch (java.io.IOException | InterruptedException e) {
+            return List.of("--no-mmap");
+        }
     }
 
     /** The first file in the manifest's scan directories (three levels deep) whose name matches, except {@code skip}. */

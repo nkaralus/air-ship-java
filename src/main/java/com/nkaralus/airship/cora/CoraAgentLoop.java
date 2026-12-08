@@ -60,7 +60,7 @@ public final class CoraAgentLoop {
             "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
             "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION",
             "CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM",
-            "SCAN_BUILDING", "RUN_SCRIPT", "DEMO_RECORD", "DEFEND_AREA", "DONE", "NONE");
+            "SCAN_BUILDING", "RUN_SCRIPT", "DEMO_RECORD", "DEFEND_AREA", "BOBBY_COMMAND", "DONE", "NONE");
     /** Tools that work on the plan itself (undo, learn): they are not steps of it. */
     static final Set<String> META_TOOLS = Set.of("UNDO_LAST_STEP", "LEARN_CORRECTION");
     /** Every tool name that is accepted: the canonical ones plus the older names (kept so saved frames and older prompts keep working). */
@@ -70,7 +70,7 @@ public final class CoraAgentLoop {
             "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
             "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION",
             "CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM",
-            "SCAN_BUILDING", "RUN_SCRIPT", "DEMO_RECORD", "DEFEND_AREA", "DONE", "NONE",
+            "SCAN_BUILDING", "RUN_SCRIPT", "DEMO_RECORD", "DEFEND_AREA", "BOBBY_COMMAND", "DONE", "NONE",
             "HELM_COMMAND", "USE_OR_OPEN_TARGET", "TASK_MANAGE", "SAVE_OR_SEARCH_RAG"
     );
     public static final String GEMMA_HOST = "127.0.0.1:8081";
@@ -189,6 +189,8 @@ public final class CoraAgentLoop {
             + "level_hold (true or false, only if asked), dock (true, only if asked to dock), order (turn left, turn right, forward, reverse or stop); "
             + "FIRE_BROADSIDE {\"side\":\"port|starboard|all\"}; REPAIR_SHIP_HULL {} restores every damaged hull block; "
             + "SCAN_BUILDING {\"name\":\"hut\",\"radius\":12} (or pos1 and pos2 as [x,y,z], or \"corners\":true for the two Corner Markers the player placed: the square between them, 20 blocks tall) saves the building around the player as a script; "
+            + "BOBBY_COMMAND {\"op\":\"attack|rest\",\"type\":\"wolf\"} Bobby the holo dog: attack hunts the nearest creature of that type (never a player or a tamed pet), rest puts him back in his Holo Dog Bed (NEVER DOCK_HOLOGRAM for Bobby: that is Cora's own form); "
+            + "the Holo Helm is an ITEM the player right-clicks on a ship to save its block layout (people say \"hollow helm\"): you cannot use it and it does not drive anything, so answer with NONE and say so; "
             + "DEFEND_AREA {\"op\":\"start|stop\",\"radius\":16} sends Bobby as the Guardian Robot Wolf to guard the Corner Marker square (else the player's spot) and attack hostiles; RUN_SCRIPT {\"name\":\"hut\"} rebuilds it where the player looks; "
             + "DEMO_RECORD {\"op\":\"start|stop\",\"name\":\"farm\"} watches the player do a task; UNDO_LAST_STEP {} takes back your last step (also when the player says undo or wrong); "
             + "CRAFT_ITEM {\"item\":\"diamond_sword\",\"count\":1} crafts from the player's inventory; SMELT_ITEM {\"item\":\"raw_iron\",\"count\":8} loads the nearest furnace with the input and fuel; "
@@ -702,6 +704,15 @@ public final class CoraAgentLoop {
             f.args.addProperty("corners", true);
             return f;
         }
+        if (m.matches(".*\\b(?:holl?ow|holo)[ -]?helm\\b.*") && !m.matches(".*\\b(?:scan|save|capture|blueprint)\\b.*")) {
+            return frame("NONE", "The Holo Helm is an item you right-click on a ship's hull to save its block layout; it does not fly anything. To fly, sit at the Helm block, or ask me to move the ship once it is launched.");
+        }
+        if (m.matches(".*\\bbobby\\b.*\\b(?:back in|into|to|in) (?:his |the )?(?:holo )?(?:dog )?bed\\b.*|.*\\b(?:put|send|tuck|tell) bobby\\b.*\\b(?:bed|sleep|rest)\\b.*")) {
+            return frame("BOBBY_COMMAND", "Bobby, to bed.", "op", "rest");
+        }
+        if (m.matches(".*\\bbobby\\b.*\\b(?:attack|kill|fight|bite|chase|get rid of|deal with)\\b.*|.*\\b(?:attack|kill|get rid of|chase)\\b.*\\bwith bobby\\b.*")) {
+            return frame("BOBBY_COMMAND", "Bobby, go!", "op", "attack", "type", namedEntity(m));
+        }
         if (m.matches("^(?:defend|guard|protect|watch)\s+(?:this|the|that|my)\s+(?:area|square|plot|place|base|camp|spot)$")) {
             ToolFrame f = frame("DEFEND_AREA", "Bobby, guard!", "op", "start");
             return f;
@@ -747,7 +758,9 @@ public final class CoraAgentLoop {
         String lower = userText.toLowerCase(Locale.ROOT).trim();
         boolean looseTool = frame.tool.equals("NONE") || frame.tool.equals("USE_BLOCK_OR_ITEM") || frame.tool.equals("USE_OR_OPEN_TARGET");
         ToolFrame area = inventoryIntent(userText);                  // "copy this area" / "defend this area" are exact commands whatever tool the model picked
-        if (area != null && (area.tool.equals("DEFEND_AREA") || (area.tool.equals("SCAN_BUILDING") && area.args.has("corners")))) {
+        if (area != null && (area.tool.equals("DEFEND_AREA") || area.tool.equals("BOBBY_COMMAND")
+                || (area.tool.equals("NONE") && lower.matches(".*\\b(?:holl?ow|holo)[ -]?helm\\b.*")) || (area.tool.equals("SCAN_BUILDING") && area.args.has("corners")))) {
+            frame.reply = area.reply;
             frame.tool = area.tool;
             frame.args = area.args;
             return;
@@ -819,6 +832,18 @@ public final class CoraAgentLoop {
         }
     }
 
+    /** BOBBY_COMMAND: {@code op} attack (nearest {@code type}) or rest (back to the bed). */
+    private static String bobbyCommand(@Nullable ServerPlayer player, JsonObject args) {
+        if (player == null) {
+            return "Blocked: there is no player";
+        }
+        return switch (CoraWorldExecutor.text(args, "op").toLowerCase(Locale.ROOT)) {
+            case "rest", "bed", "sleep" -> BobbyManager.sendToBed(player);
+            case "attack", "kill", "fight" -> BobbyManager.attackTarget(player, CoraWorldExecutor.text(args, "type"));
+            default -> "Blocked: Bobby can attack or rest";
+        };
+    }
+
     /** DEFEND_AREA: Bobby guards the Corner Marker square (post = its centre, radius covers it), else the player's own spot. */
     private static String defendArea(@Nullable ServerPlayer player, JsonObject args) {
         if (player == null) {
@@ -834,7 +859,8 @@ public final class CoraAgentLoop {
             post = new BlockPos((marked[0].getX() + marked[1].getX()) / 2, Math.min(marked[0].getY(), marked[1].getY()) + 1, (marked[0].getZ() + marked[1].getZ()) / 2);
             radius = Math.max(4, Math.min(48, (int) Math.ceil(Math.hypot(Math.abs(marked[0].getX() - marked[1].getX()), Math.abs(marked[0].getZ() - marked[1].getZ())) / 2.0) + 2));
         }
-        return BobbyManager.defendArea(player, post, radius);
+        String line = BobbyManager.defendArea(player, post, radius);
+        return marked == null && line.startsWith("Bobby is on guard") ? line + "; no Corner Markers are placed, so he guards where you stand (place two to mark the area)" : line;
     }
 
     /** SCAN_BUILDING: the box {@code pos1}/{@code pos2}, else {@code radius} (default 12) around the player, saved as a script and a structure. */
@@ -858,10 +884,13 @@ public final class CoraAgentLoop {
                 return "Blocked: pos1 and pos2 must be [x, y, z] numbers";
             }
         }
+        boolean autoAnchored = false;
         if (args.has("corners") && args.get("corners").getAsBoolean()) {
             BlockPos[] marked = com.nkaralus.airship.item.CornerMarkerItem.cornersOf(player);
-            if (marked == null) {
-                return "Blocked: place two Corner Markers first (right-click a block with each)";
+            if (marked == null) {                                 // no markers: copy the 24x24 square around the player, 20 tall, and say so
+                BlockPos at = player.blockPosition();
+                marked = new BlockPos[]{at.offset(-12, -1, -12), at.offset(12, -1, 12)};
+                autoAnchored = true;
             }
             p1 = new BlockPos(Math.min(marked[0].getX(), marked[1].getX()), Math.min(marked[0].getY(), marked[1].getY()), Math.min(marked[0].getZ(), marked[1].getZ()));
             p2 = new BlockPos(Math.max(marked[0].getX(), marked[1].getX()), p1.getY() + CornerMarkerCapture.DEFAULT_HEIGHT - 1, Math.max(marked[0].getZ(), marked[1].getZ()));
@@ -872,7 +901,8 @@ public final class CoraAgentLoop {
                 return "Blocked: there are no blocks within " + r + " blocks of you";
             }
             return "Scanned " + scan.blocks() + " blocks as " + scan.name() + " (" + CoraScripts.paletteSummary(scan.palette(), 4) + ") -> " + scan.script()
-                    + (scan.structure() != null ? " and " + scan.structure() : "") + "; say \"build " + scan.name() + " here\" to rebuild it";
+                    + (scan.structure() != null ? " and " + scan.structure() : "") + "; say \"build " + scan.name() + " here\" to rebuild it"
+                    + (autoAnchored ? ". You had no Corner Markers placed, so I copied the 25x25 square around you, 20 tall; place two Corner Markers (right-click a block with each) to choose the exact corners" : "");
         } catch (IllegalArgumentException | java.io.IOException e) {
             return "Blocked: " + e.getMessage();
         }
@@ -1128,6 +1158,7 @@ public final class CoraAgentLoop {
             case "DOCK_HOLOGRAM" -> CoraWorldExecutor.dockHologram(level, player);
             case "SCAN_BUILDING" -> scanBuilding(level, player, args);
             case "DEFEND_AREA" -> defendArea(player, args);
+            case "BOBBY_COMMAND" -> bobbyCommand(player, args);
             case "RUN_SCRIPT" -> {
                 BlockPos origin = CoraWorldExecutor.explicitPos(args, player);
                 if (origin == null && player != null) {

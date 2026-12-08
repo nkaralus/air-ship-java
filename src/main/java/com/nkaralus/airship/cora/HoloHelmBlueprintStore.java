@@ -27,45 +27,86 @@ public final class HoloHelmBlueprintStore {
 
     public static final class SavedBlock {
         public int dx, dy, dz;
+        /** Registry id, e.g. {@code minecraft:oak_stairs}. */
         public String block;
+        /** Every block-state property as {@code facing=north,half=bottom,shape=straight}; empty for a stateless block (and for old files, which restore the default state). */
+        public String state = "";
+
         public SavedBlock(int dx, int dy, int dz, String block) {
             this.dx = dx; this.dy = dy; this.dz = dz; this.block = block;
         }
+
+        public SavedBlock(int dx, int dy, int dz, BlockState st) {
+            this(dx, dy, dz, BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString());
+            this.state = propertiesOf(st);
+        }
+
+        /** The exact saved state (stairs, slabs, facing, trapdoors, fences...), or the block's default state when the id is unknown. */
+        public BlockState toBlockState() {
+            net.minecraft.resources.ResourceLocation id = net.minecraft.resources.ResourceLocation.tryParse(block);
+            if (id == null || !BuiltInRegistries.BLOCK.containsKey(id)) {
+                return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+            }
+            BlockState st = BuiltInRegistries.BLOCK.get(id).defaultBlockState();
+            if (state == null || state.isEmpty()) {
+                return st;
+            }
+            for (String pair : state.split(",")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                var prop = st.getBlock().getStateDefinition().getProperty(pair.substring(0, eq));
+                if (prop != null) {
+                    st = withProperty(st, prop, pair.substring(eq + 1));
+                }
+            }
+            return st;
+        }
+
+        private static <T extends Comparable<T>> BlockState withProperty(BlockState st, net.minecraft.world.level.block.state.properties.Property<T> prop, String value) {
+            return prop.getValue(value).map(v -> st.setValue(prop, v)).orElse(st);
+        }
+    }
+
+    static String propertiesOf(BlockState st) {
+        StringBuilder sb = new StringBuilder();
+        for (var prop : st.getProperties()) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(prop.getName()).append('=').append(propertyName(st, prop));
+        }
+        return sb.toString();
+    }
+
+    private static <T extends Comparable<T>> String propertyName(BlockState st, net.minecraft.world.level.block.state.properties.Property<T> prop) {
+        return prop.getName(st.getValue(prop));
     }
 
     public static final class SavedAirshipBlueprint {
         public String shipId;
         public int blockCount;
+        /** True when the hull had more than {@link #MAX_FLOOD_BLOCKS} blocks and the rest was not saved. */
+        public boolean truncated;
         public List<SavedBlock> blocks = new ArrayList<>();
     }
 
     private HoloHelmBlueprintStore() {}
 
+    /**
+     * The hull around {@code helmPos}, scanned with the assembler's own rules ({@link com.nkaralus.airship.ship.ShipAssemblyCore#captureStructure}):
+     * terrain (dirt, stone, sand, water, leaves, ores...) and the dock a Landing Slab / Clamp belongs to are never taken, so a docked ship does not
+     * grab the ground. Every block keeps its full block state.
+     */
     public static SavedAirshipBlueprint captureConnectedShip(ServerLevel level, BlockPos helmPos, String shipId) {
         SavedAirshipBlueprint bp = new SavedAirshipBlueprint();
         bp.shipId = shipId;
-        Set<BlockPos> visited = new HashSet<>();
-        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
-        queue.add(helmPos);
-        visited.add(helmPos);
-
-        while (!queue.isEmpty() && bp.blocks.size() < MAX_FLOOD_BLOCKS) {
-            BlockPos cur = queue.poll();
-            BlockState st = level.getBlockState(cur);
-            if (st.isAir()) continue;
-            bp.blocks.add(new SavedBlock(
-                    cur.getX() - helmPos.getX(),
-                    cur.getY() - helmPos.getY(),
-                    cur.getZ() - helmPos.getZ(),
-                    BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString()));
-
-            for (BlockPos nb : new BlockPos[]{
-                    cur.above(), cur.below(), cur.north(), cur.south(), cur.east(), cur.west()}) {
-                if (visited.add(nb) && !level.getBlockState(nb).isAir()) {
-                    queue.add(nb);
-                }
-            }
+        var result = com.nkaralus.airship.ship.ShipAssemblyCore.captureStructure(level, helmPos, MAX_FLOOD_BLOCKS);
+        for (var c : result.blocks()) {
+            bp.blocks.add(new SavedBlock(c.dx(), c.dy(), c.dz(), c.state()));
         }
+        bp.truncated = result.tooBig();
         bp.blockCount = bp.blocks.size();
         return bp;
     }

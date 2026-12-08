@@ -12,6 +12,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.monster.Monster;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -38,6 +39,7 @@ public final class BobbyManager {
     public static final int BED_RADIUS = 10;
     public static final double SHIP_BED_RADIUS = 16.0;
     private static final double LEASH = 40.0;
+    private static final long BOUND_SAY_COOLDOWN_TICKS = 6000L;
 
     private static final class PlayerState {
         double lx = Double.NaN;
@@ -47,6 +49,7 @@ public final class BobbyManager {
         long lastTick = -1;
         long lastScan = -1000L;
         long lastThreatScan;
+        long lastBoundSay = -100000L;
         @Nullable BlockPos bed;
         @Nullable UUID bobby;
     }
@@ -175,6 +178,7 @@ public final class BobbyManager {
         boolean first = st.bed == null;
         st.bed = pos.immutable();
         if (first) {
+            st.lastBoundSay = player.serverLevel().getGameTime();
             say(player, "bound", player.getRandom());
         }
     }
@@ -215,7 +219,10 @@ public final class BobbyManager {
             BlockPos found = findBed(level, player);
             if (found != null && st.bed == null) {
                 st.bed = found;
-                say(player, "bound", level.random);
+                if (now - st.lastBoundSay > BOUND_SAY_COOLDOWN_TICKS) {          // walking away and back is not a new bed: do not repeat the speech every time
+                    st.lastBoundSay = now;
+                    say(player, "bound", level.random);
+                }
             } else if (found != null) {
                 st.bed = found;                                  // a bed on a moving ship follows the ship
             } else {
@@ -277,11 +284,45 @@ public final class BobbyManager {
     public static String defendArea(ServerPlayer player, BlockPos post, double radius) {
         BobbyHoloEntity bobby = deploy(player);
         if (bobby == null) {
-            return "Blocked: Bobby sleeps in a Holo Dog Bed; put one within " + BED_RADIUS + " blocks of you first";
+            return "Blocked: Bobby sleeps in a Holo Dog Bed and there is none within " + BED_RADIUS + " blocks of you; craft and place one (it is in the Airships tab), then ask me again";
         }
         bobby.startSentry(post, radius);
         bobby.moveTo(post.getX() + 0.5, post.getY(), post.getZ() + 0.5, bobby.getYRot(), 0.0f);
         return "Bobby is on guard at " + post.toShortString() + " as the Guardian Robot Wolf (radius " + (int) Math.max(4.0, Math.min(48.0, radius)) + ")";
+    }
+
+    /** "Cora, have Bobby attack the wolf": Bobby (out of his bed if need be) hunts the nearest creature of {@code type} within 24 blocks, never a player, a tamed pet or a holo companion. */
+    public static String attackTarget(ServerPlayer player, String type) {
+        BobbyHoloEntity bobby = deploy(player);
+        if (bobby == null) {
+            return "Blocked: Bobby sleeps in a Holo Dog Bed; put one within " + BED_RADIUS + " blocks of you first (see its recipe in the Airships tab)";
+        }
+        String want = type == null ? "" : type.toLowerCase(java.util.Locale.ROOT).replace("minecraft:", "");
+        LivingEntity target = player.serverLevel().getEntitiesOfClass(LivingEntity.class, player.getBoundingBox().inflate(24.0), e -> {
+                    if (!e.isAlive() || e == player || e instanceof Player || e instanceof BobbyHoloEntity || e instanceof CoraBotEntity || e instanceof CoraHologramEntity
+                            || e instanceof net.minecraft.world.entity.decoration.ArmorStand || (e instanceof net.minecraft.world.entity.TamableAnimal t && t.isTame())) {
+                        return false;
+                    }
+                    String id = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath();
+                    return want.isEmpty() ? e instanceof Enemy : id.equals(want);
+                }).stream().min(java.util.Comparator.comparingDouble(e -> e.distanceToSqr(player))).orElse(null);
+        if (target == null) {
+            return "Blocked: I see no " + (want.isEmpty() ? "hostile creature" : want) + " within 24 blocks of you for Bobby to attack";
+        }
+        bobby.engage(target);
+        return "Bobby is going after the " + net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(target.getType()).getPath();
+    }
+
+    /** "Put Bobby back in his bed": the projection is dismissed (he comes out again when the player stands still). */
+    public static String sendToBed(ServerPlayer player) {
+        BobbyHoloEntity bobby = bobbyOf(player);
+        if (bobby == null) {
+            return "Blocked: Bobby is already in his bed";
+        }
+        bobby.stopSentry();
+        dismiss(bobby);
+        STATES.computeIfAbsent(player.getUUID(), k -> new PlayerState()).idle = -BobbyManager.IDLE_TICKS;   // let him rest a while before he trots out again
+        return "Bobby curls up in his Holo Dog Bed";
     }
 
     /** Ends Area Guard Mode; he trots back to the player and reverts once calm. */

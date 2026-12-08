@@ -53,8 +53,7 @@ public final class CornerMarkerCapture {
                     BlockState bs = level.getBlockState(p);
                     if (!bs.isAir()) {
                         st.blocks.add(new HoloHelmBlueprintStore.SavedBlock(
-                                x - minX, y - baseY, z - minZ,
-                                BuiltInRegistries.BLOCK.getKey(bs.getBlock()).toString()));
+                                x - minX, y - baseY, z - minZ, bs));
                     }
                 }
             }

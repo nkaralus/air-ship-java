@@ -1321,6 +1321,56 @@ public final class CoraGameTests {
                 .thenSucceed();
     }
 
+    /** The Holo Helm keeps every block-state property and, like the assembler, never grabs the ground or the dock a docked ship rests on. */
+    @GameTest(template = "empty")
+    public static void holoHelmKeepsBlockStatesAndLeavesTheGroundBehind(GameTestHelper helper) {
+        var level = helper.getLevel();
+        BlockPos helm = helper.absolutePos(new BlockPos(4, 3, 4));
+        var stairs = Blocks.OAK_STAIRS.defaultBlockState().setValue(net.minecraft.world.level.block.StairBlock.FACING, net.minecraft.core.Direction.EAST)
+                .setValue(net.minecraft.world.level.block.StairBlock.HALF, net.minecraft.world.level.block.state.properties.Half.TOP);
+        var slab = Blocks.OAK_SLAB.defaultBlockState().setValue(net.minecraft.world.level.block.SlabBlock.TYPE, net.minecraft.world.level.block.state.properties.SlabType.TOP);
+        var trapdoor = Blocks.OAK_TRAPDOOR.defaultBlockState().setValue(net.minecraft.world.level.block.TrapDoorBlock.OPEN, true)
+                .setValue(net.minecraft.world.level.block.TrapDoorBlock.FACING, net.minecraft.core.Direction.WEST);
+        level.setBlockAndUpdate(helm, com.nkaralus.airship.registry.ModBlocks.HELM.get().defaultBlockState());
+        level.setBlockAndUpdate(helm.east(), stairs);
+        level.setBlockAndUpdate(helm.east(2), slab);
+        level.setBlockAndUpdate(helm.east(3), trapdoor);
+        level.setBlockAndUpdate(helm.below(), Blocks.OAK_PLANKS.defaultBlockState());
+        level.setBlockAndUpdate(helm.below(2), Blocks.DIRT.defaultBlockState());       // the ground the ship rests on
+        level.setBlockAndUpdate(helm.below(3), Blocks.STONE.defaultBlockState());
+        var bp = com.nkaralus.airship.cora.HoloHelmBlueprintStore.captureConnectedShip(level, helm, "state_test");
+        helper.assertTrue(bp.blocks.stream().noneMatch(b -> b.block.equals("minecraft:dirt") || b.block.equals("minecraft:stone")), "the hull grabbed the ground: " + bp.blockCount + " blocks");
+        helper.assertTrue(bp.blockCount == 5, "expected helm + stairs + slab + trapdoor + planks, got " + bp.blockCount);
+        var east = bp.blocks.stream().filter(b -> b.dx == 1 && b.dy == 0).findFirst().orElseThrow().toBlockState();
+        helper.assertTrue(east.equals(stairs), "stairs lost their facing/half: " + east);
+        helper.assertTrue(bp.blocks.stream().filter(b -> b.dx == 2).findFirst().orElseThrow().toBlockState().equals(slab), "the top slab lost its type");
+        helper.assertTrue(bp.blocks.stream().filter(b -> b.dx == 3).findFirst().orElseThrow().toBlockState().equals(trapdoor), "the open trapdoor lost its state");
+        helper.succeed();
+    }
+
+    /** Bobby and Holo Helm talk are exact commands, and the area commands explain what is missing instead of failing silently. */
+    @GameTest(template = "empty")
+    public static void bobbyCommandsAndAreaGuidanceAreHelpful(GameTestHelper helper) {
+        var rest = com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("Cora, could you put Bobby back in his bed?");
+        helper.assertTrue(rest != null && rest.tool.equals("BOBBY_COMMAND") && rest.args.get("op").getAsString().equals("rest"), "put Bobby back in his bed: " + (rest == null ? null : rest.tool));
+        var attack = com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("There's a wolf on our ship. Could you get rid of the wolf for me with Bobby?");
+        helper.assertTrue(attack != null && attack.tool.equals("BOBBY_COMMAND") && attack.args.get("op").getAsString().equals("attack") && attack.args.get("type").getAsString().equals("wolf"),
+                "get rid of the wolf with Bobby: " + (attack == null ? null : attack.tool + attack.args));
+        var holo = com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("Can you use the hollow helm?");
+        helper.assertTrue(holo != null && holo.tool.equals("NONE") && holo.reply.contains("right-click"), "the hollow helm is an item, Cora must say so");
+        var model = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        model.tool = "DOCK_HOLOGRAM";                                        // what the 4B model picked for "put Bobby back in his bed"
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(model, "Cora, could you put Bobby back in his bed?");
+        helper.assertTrue(model.tool.equals("BOBBY_COMMAND"), "reconcile must override the model's DOCK_HOLOGRAM for Bobby: " + model.tool);
+        var sp = agentPlayer(helper);
+        com.nkaralus.airship.cora.BobbyManager.resetForTest();
+        String noBed = com.nkaralus.airship.cora.BobbyManager.defendArea(sp, sp.blockPosition(), 12.0);
+        helper.assertTrue(noBed.startsWith("Blocked:") && noBed.contains("Holo Dog Bed") && noBed.contains("craft and place"), "no-bed guidance: " + noBed);
+        helper.assertTrue(com.nkaralus.airship.cora.BobbyManager.attackTarget(sp, "wolf").contains("Holo Dog Bed"), "attack without a bed must explain the bed");
+        helper.assertTrue(com.nkaralus.airship.cora.BobbyManager.sendToBed(sp).equals("Blocked: Bobby is already in his bed"), "rest when he is in bed");
+        helper.succeed();
+    }
+
     /** "Cora, defend this area": Bobby becomes the Guardian Robot Wolf, goes to the zombie that wanders into the square and bites it; the sentry holds its post. */
     @GameTest(template = "empty", timeoutTicks = 600, batch = "cora_batch_bobby_sentry")
     public static void bobbySentryAttacksHostilesInTheGuardedArea(GameTestHelper helper) {

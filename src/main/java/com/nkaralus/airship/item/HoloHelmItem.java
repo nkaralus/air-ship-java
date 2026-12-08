@@ -26,7 +26,7 @@ public class HoloHelmItem extends Item {
         try {
             Path dir = FMLPaths.GAMEDIR.get().resolve("cora_blueprints");
             HoloHelmBlueprintStore.save(bp, dir);
-            ctx.getPlayer().displayClientMessage(Component.literal("Holo Helm saved " + bp.blockCount + " blocks as " + id), true);
+            ctx.getPlayer().displayClientMessage(Component.literal("Holo Helm saved " + bp.blockCount + " hull blocks as " + id + (bp.truncated ? " (hull larger than " + HoloHelmBlueprintStore.MAX_FLOOD_BLOCKS + ", rest not saved)" : "")), true);
         } catch (Exception e) {
             ctx.getPlayer().displayClientMessage(Component.literal("Holo Helm could not save: " + e.getMessage()), true);
         }

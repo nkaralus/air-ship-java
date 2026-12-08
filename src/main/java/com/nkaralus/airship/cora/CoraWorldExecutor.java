@@ -568,7 +568,7 @@ public final class CoraWorldExecutor {
         if (target.equals("helm")) {
             AirshipEntity ship = nearestShip(level, player);
             if (ship == null) {
-                return "Blocked: no airship within " + (int) SHIP_REACH + " blocks";
+                return noShipMessage(level, player);
             }
             if (ship.getPilot() != null && !ship.isPilot(player)) {
                 return "Blocked: someone else has the helm";
@@ -1115,6 +1115,21 @@ public final class CoraWorldExecutor {
 
     /** The ship the player flies, else the nearest one within {@link #SHIP_REACH} (repairs and the helm do not need you in the seat). */
     @Nullable
+    /** "No airship within 48 blocks", plus what to do when a Helm block is near: that ship is still docked as blocks in the world and has to be launched first. */
+    public static String noShipMessage(ServerLevel level, @Nullable ServerPlayer player) {
+        String base = "Blocked: no airship within " + (int) SHIP_REACH + " blocks";
+        if (player == null) {
+            return base;
+        }
+        BlockPos at = player.blockPosition();
+        for (BlockPos p : BlockPos.betweenClosed(at.offset(-24, -12, -24), at.offset(24, 12, 24))) {
+            if (level.getBlockState(p).is(com.nkaralus.airship.registry.ModBlocks.HELM.get())) {
+                return base + "; the ship with the Helm at " + p.getX() + "," + p.getY() + "," + p.getZ() + " is still docked as blocks - right-click its Helm to launch it, then ask me again";
+            }
+        }
+        return base;
+    }
+
     public static AirshipEntity nearestShip(ServerLevel level, @Nullable ServerPlayer player) {
         if (player == null) {
             return null;
@@ -1178,7 +1193,7 @@ public final class CoraWorldExecutor {
      */
     public static String helmSet(ServerLevel level, @Nullable AirshipEntity ship, @Nullable ServerPlayer pilot, JsonObject args) {
         if (ship == null) {
-            return "Blocked: no airship within " + (int) SHIP_REACH + " blocks";
+            return noShipMessage(level, pilot);
         }
         String seated = "";
         if (pilot != null && !ship.isPilot(pilot)) {
