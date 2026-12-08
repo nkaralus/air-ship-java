@@ -379,9 +379,9 @@ public final class CoraGameTests {
                     int before = sent.size();
                     helper.assertTrue(run(helper, source.apply(note), "cora note the starboard cannon jams") == 1, "/cora note did not run");
                     helper.assertTrue(sent.size() == before + 1 && sent.get(before).contains("note the starboard cannon jams"), "a non-operator's /cora note was not chat");
-                    helper.assertTrue(noteRag.saved.equals(List.of("the starboard cannon jams")), "'note ...' was not saved to Mule RAG (the fake): " + noteRag.saved);
                 })
                 .thenExecuteAfter(2, () -> {
+                    helper.assertTrue(noteRag.saved.equals(List.of("the starboard cannon jams")), "'note ...' was not saved to Mule RAG (the fake): " + noteRag.saved);
                     offline[0] = true;
                     run(helper, source.apply(down), "cora are you there");
                 })
@@ -648,7 +648,7 @@ public final class CoraGameTests {
     }
 
     /** What the player literally typed wins over a careless model: a block they named, and coordinates they gave. */
-    @GameTest(template = "empty", timeoutTicks = 80, batch = "cora_batch_reconcile")
+    @GameTest(template = "empty", timeoutTicks = 200, batch = "cora_batch_reconcile")
     public static void coraAgentLoopHonoursTheBlockAndCoordinatesThePlayerNamed(GameTestHelper helper) {
         var level = helper.getLevel();
         CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
@@ -674,9 +674,9 @@ public final class CoraGameTests {
                     move[0] = true;
                     run(helper, sourceFor(helper, go, sp), "cora fly to " + coords);
                 })
-                .thenExecuteAfter(3, () -> {
+                .thenExecuteAfter(100, () -> {                                 // the step is only done when she has really arrived
                     try {
-                        helper.assertTrue(go.has("[Cora Action] MOVE_TO: Flying to " + (int) dest.x + "," + (int) dest.y + "," + (int) dest.z), "MOVE_TO ignored the coordinates: " + go.lines);
+                        helper.assertTrue(go.has("[Cora Action] MOVE_TO: Moved to " + (int) dest.x + "," + (int) dest.y + "," + (int) dest.z), "MOVE_TO ignored the coordinates: " + go.lines);
                         helper.assertTrue(drone.isOnErrand(), "the drone was not sent anywhere");
                     } finally {
                         drone.discard();
@@ -746,7 +746,7 @@ public final class CoraGameTests {
         Capture cap = new Capture();
         run(helper, sourceFor(helper, cap, sp), "cora build a tower of glass and then mark the spot with stone");
         helper.startSequence()
-                .thenExecuteAfter(12, () -> {
+                .thenExecuteAfter(40, () -> {                                  // one step a second: the second step waits 20 ticks after the first
                     try {
                         helper.assertTrue(gemmaRequests.size() == 1, "Gemma was asked " + gemmaRequests.size() + " times, expected once");
                         var gemma = com.google.gson.JsonParser.parseString(gemmaRequests.get(0)).getAsJsonObject();
@@ -875,7 +875,7 @@ public final class CoraGameTests {
         Capture cap = new Capture();
         run(helper, sourceFor(helper, cap, sp), "cora build a tower of glass and then mark the spot with stone");
         helper.startSequence()
-                .thenExecuteAfter(14, () -> {
+                .thenExecuteAfter(40, () -> {
                     try {
                         helper.assertTrue(cap.has("running Gemma's plan directly"), "the fallback was not announced: " + cap.lines);
                         helper.assertTrue(level.getBlockState(tower).is(Blocks.GLASS) && level.getBlockState(tower.above()).is(Blocks.GLASS) && level.getBlockState(marker).is(Blocks.STONE),
@@ -976,10 +976,10 @@ public final class CoraGameTests {
             r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"inspect\"" + at + "}");
             helper.assertTrue(r.contains("10x cobblestone") && r.contains("26 of 27 slots free"), "inspect: " + r);
             r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"take\",\"item\":\"cobblestone\",\"count\":4" + at + "}");
-            helper.assertTrue(r.startsWith("Took 4x minecraft:cobblestone") && container.getItem(0).getCount() == 6, "take: " + r + " left " + container.getItem(0));
+            helper.assertTrue(r.startsWith("Transferred 4x minecraft:cobblestone from barrel") && container.getItem(0).getCount() == 6, "take: " + r + " left " + container.getItem(0));
             helper.assertTrue(sp.getInventory().countItem(net.minecraft.world.item.Items.COBBLESTONE) == 4, "the taken items are not in the player's inventory");
             r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"deposit\",\"item\":\"cobblestone\",\"count\":3" + at + "}");
-            helper.assertTrue(r.startsWith("Deposited 3x") && container.getItem(0).getCount() == 9 && sp.getInventory().countItem(net.minecraft.world.item.Items.COBBLESTONE) == 1, "deposit: " + r);
+            helper.assertTrue(r.startsWith("Transferred 3x minecraft:cobblestone from player inventory into barrel") && container.getItem(0).getCount() == 9 && sp.getInventory().countItem(net.minecraft.world.item.Items.COBBLESTONE) == 1, "deposit: " + r);
             sp.getInventory().add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.IRON_HELMET));
             r = tool.apply("OPEN_AND_TRANSFER", "{\"action\":\"equip\",\"item\":\"iron_helmet\"}");
             helper.assertTrue(r.startsWith("Equipped") && sp.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.HEAD).is(net.minecraft.world.item.Items.IRON_HELMET), "equip on the player: " + r);
@@ -1128,5 +1128,160 @@ public final class CoraGameTests {
                     resetAgentHooks();
                 })
                 .thenSucceed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ the execution harness and correction memory
+
+    /** A chest at {@code pos} that the player really opens: the click, then the menu (what PlayerInteractionMemory listens to). */
+    private static void openChestAs(GameTestHelper helper, net.minecraft.server.level.ServerPlayer sp, BlockPos pos) {
+        var level = helper.getLevel();
+        level.setBlock(pos, Blocks.CHEST.defaultBlockState(), 3);
+        var hit = new net.minecraft.world.phys.BlockHitResult(Vec3.atCenterOf(pos), net.minecraft.core.Direction.UP, pos, false);
+        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.post(new net.neoforged.neoforge.event.entity.player.PlayerInteractEvent.RightClickBlock(
+                sp, net.minecraft.world.InteractionHand.MAIN_HAND, pos, hit));
+        sp.openMenu((net.minecraft.world.MenuProvider) level.getBlockEntity(pos));
+        sp.closeContainer();
+    }
+
+    private static void resetHarness() {
+        com.nkaralus.airship.cora.CoraStepHarness.resetForTest();
+        com.nkaralus.airship.cora.PlayerInteractionMemory.resetForTest();
+    }
+
+    /**
+     * Opening a chest records {@code last_opened_container} (block, exact position, dimension). "put diamonds from my inventory in the box I used last" then
+     * becomes an ordered plan: step 1 flies to that chest, step 2 transfers into it, at least 20 ticks apart, each logged VERIFIED with its physical
+     * outcome. The diamonds really end up in that exact chest, and not in a decoy chest that is nearer.
+     */
+    @GameTest(template = "empty", timeoutTicks = 260, batch = "cora_batch_harness_put")
+    public static void coraRemembersTheChestYouOpenedAndPutsDiamondsInItStepByStep(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
+        CoraMuleBridge.setContextForTest(ctx);
+        resetHarness();
+        var sp = agentPlayer(helper);
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });
+        CoraMuleBridge.setBrainForTest(request -> java.util.concurrent.CompletableFuture.failedFuture(new java.net.ConnectException("refused")));   // the keyword plan carries the request
+        BlockPos used = sp.blockPosition().offset(6, 0, 0);
+        BlockPos decoy = sp.blockPosition().offset(1, 0, 2);                      // nearer to the player, but never opened
+        level.setBlock(decoy, Blocks.CHEST.defaultBlockState(), 3);
+        openChestAs(helper, sp, used);
+        var remembered = ctx.state(sp.getUUID()).last_opened_container;
+        helper.assertTrue(remembered != null && remembered.block.equals("minecraft:chest") && remembered.pos[0] == used.getX() && remembered.pos[1] == used.getY()
+                && remembered.pos[2] == used.getZ() && remembered.dimension.equals("minecraft:overworld"), "last_opened_container was not recorded: " + (remembered == null ? null : remembered.block));
+        helper.assertTrue(ctx.state(sp.getUUID()).recent_player_actions.stream().anyMatch(a -> a.action.equals("opened_container")), "the open was not in recent_player_actions");
+        sp.getInventory().add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 16));
+        helper.assertTrue(com.nkaralus.airship.cora.CoraCompanions.summon(sp).ok(), "could not wake the drone");
+        var drone = com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp);
+        String where = "chest [" + used.getX() + "," + used.getY() + "," + used.getZ() + "]";
+        Capture cap = new Capture();
+        run(helper, sourceFor(helper, cap, sp), "cora put diamonds from my inventory in the box I used last");
+        helper.startSequence()
+                .thenExecuteAfter(5, () -> {
+                    var plan = ctx.state(sp.getUUID()).current_plan;
+                    helper.assertTrue(plan.size() == 2 && plan.get(0).tool.equals("MOVE_TO") && plan.get(1).tool.equals("OPEN_AND_TRANSFER"), "the plan is not 2 ordered steps: " + cap.lines);
+                    helper.assertTrue(plan.get(1).status.equals("PENDING"), "step 2 must wait for step 1, it was " + plan.get(1).status);
+                    helper.assertTrue(((net.minecraft.world.Container) level.getBlockEntity(used)).isEmpty(), "the chest was filled before the flight finished");
+                })
+                .thenExecuteAfter(150, () -> {
+                    try {
+                        var plan = ctx.state(sp.getUUID()).current_plan;
+                        helper.assertTrue(plan.size() == 2 && plan.stream().allMatch(s -> s.status.equals("VERIFIED")), "the steps are not both VERIFIED: " + plan.stream().map(s -> s.tool + "=" + s.status + ":" + s.outcome).toList() + " " + cap.lines);
+                        helper.assertTrue(plan.get(0).outcome.equals("Moved to " + where), "step 1 outcome: " + plan.get(0).outcome);
+                        helper.assertTrue(plan.get(1).outcome.equals("Transferred 16x minecraft:diamond from player inventory into " + where), "step 2 outcome: " + plan.get(1).outcome);
+                        helper.assertTrue(plan.get(1).ran_at_tick - plan.get(0).ran_at_tick >= com.nkaralus.airship.cora.CoraStepHarness.STEP_INTERVAL_TICKS,
+                                "steps ran " + (plan.get(1).ran_at_tick - plan.get(0).ran_at_tick) + " ticks apart, expected at least 20");
+                        var chest = (net.minecraft.world.Container) level.getBlockEntity(used);
+                        var other = (net.minecraft.world.Container) level.getBlockEntity(decoy);
+                        helper.assertTrue(chest.countItem(net.minecraft.world.item.Items.DIAMOND) == 16 && other.isEmpty() && sp.getInventory().countItem(net.minecraft.world.item.Items.DIAMOND) == 0,
+                                "the diamonds are not all in the chest the player used: chest " + chest.countItem(net.minecraft.world.item.Items.DIAMOND) + ", decoy empty " + other.isEmpty());
+                        helper.assertTrue(cap.has("[Cora Plan] 1. MOVE_TO -> 2. OPEN_AND_TRANSFER"), cap.lines.toString());
+                    } finally {
+                        drone.discard();
+                        level.removeBlock(used, false);
+                        level.removeBlock(decoy, false);
+                        resetHarness();
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /**
+     * "that was wrong, put them back" in the middle of a plan: the deposit has happened, the two marker steps have not. The plan halts (the markers are
+     * never placed), the diamonds go back to the player's inventory, the deposit step is ROLLED_BACK, and the lesson (wrong_action -> corrected_rule)
+     * is kept in the context window, saved to Mule RAG (the fake) as cora-lessons, and found again when the same kind of request is planned.
+     */
+    @GameTest(template = "empty", timeoutTicks = 200, batch = "cora_batch_harness_undo")
+    public static void coraHaltsUndoesAndLearnsWhenTheCorrectionComes(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
+        CoraMuleBridge.setContextForTest(ctx);
+        resetHarness();
+        var sp = agentPlayer(helper);
+        FakeRag rag = new FakeRag();
+        com.nkaralus.airship.cora.CoraAgentLoop.setRagForTest(rag);
+        System.clearProperty("forge.cora.gemma");
+        com.nkaralus.airship.cora.CoraAgentLoop.setSpeakerForTest((text, mood) -> { });
+        CoraMuleBridge.setGemmaForTest(request -> brainSays(gemmaPlan(
+                "{\"tool\":\"OPEN_AND_TRANSFER\",\"args\":{\"action\":\"deposit\",\"item\":\"minecraft:diamond\",\"count\":\"all\",\"container\":\"last\"},\"why\":\"put the diamonds away\"}",
+                "{\"tool\":\"PLACE_BLOCK\",\"args\":{\"block_id\":\"minecraft:stone\",\"dx\":2,\"dy\":0,\"dz\":2},\"why\":\"first marker\"}",
+                "{\"tool\":\"PLACE_BLOCK\",\"args\":{\"block_id\":\"minecraft:stone\",\"dx\":3,\"dy\":0,\"dz\":3},\"why\":\"second marker\"}")));
+        CoraMuleBridge.setBrainForTest(request -> java.util.concurrent.CompletableFuture.failedFuture(new java.net.ConnectException("refused")));   // the plan runs directly
+        BlockPos chestPos = sp.blockPosition().offset(3, 0, 0);
+        openChestAs(helper, sp, chestPos);
+        sp.getInventory().add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 16));
+        BlockPos m1 = sp.blockPosition().offset(2, 0, 2);
+        BlockPos m2 = sp.blockPosition().offset(3, 0, 3);
+        Capture cap = new Capture();
+        String request = "cora put the diamonds from my inventory in the box I used last and then mark two spots with stone";
+        run(helper, sourceFor(helper, cap, sp), request);
+        helper.startSequence()
+                .thenExecuteAfter(8, () -> {
+                    var chest = (net.minecraft.world.Container) level.getBlockEntity(chestPos);
+                    var plan = ctx.state(sp.getUUID()).current_plan;
+                    helper.assertTrue(plan.size() == 3 && plan.get(0).status.equals("VERIFIED") && plan.get(1).status.equals("PENDING"), "expected step 1 done and step 2 waiting: "
+                            + plan.stream().map(s -> s.tool + "=" + s.status).toList() + " " + cap.lines);
+                    helper.assertTrue(chest.countItem(net.minecraft.world.item.Items.DIAMOND) == 16, "the deposit did not happen first");
+                    run(helper, sourceFor(helper, cap, sp), "cora that was wrong, put them back");                     // the correction, mid-plan
+                    helper.assertTrue(sp.getInventory().countItem(net.minecraft.world.item.Items.DIAMOND) == 16 && chest.isEmpty(), "the diamonds were not returned at once: " + cap.lines);
+                })
+                .thenExecuteAfter(60, () -> {                                                                      // long enough for steps 2 and 3 to have run, had they not been halted
+                    try {
+                        var plan = ctx.state(sp.getUUID()).current_plan;
+                        helper.assertTrue(plan.get(0).status.equals("ROLLED_BACK") && plan.get(1).status.equals("FAILED") && plan.get(2).status.equals("FAILED"),
+                                "the plan was not halted and rolled back: " + plan.stream().map(s -> s.tool + "=" + s.status + ":" + s.outcome).toList());
+                        helper.assertTrue(level.isEmptyBlock(m1) && level.isEmptyBlock(m2), "a marker was placed after the correction");
+                        helper.assertTrue(cap.has("[Cora] Stopped.") && cap.has("returned 16x minecraft:diamond"), "the stop and the undo were not reported: " + cap.lines);
+                        helper.assertTrue(ctx.lessons.size() == 1 && ctx.lessons.get(0).wrong_action.contains("Transferred 16x minecraft:diamond")
+                                && ctx.lessons.get(0).corrected_rule.contains("that was wrong") && ctx.lessons.get(0).request.contains("box I used last"), "the lesson is not in the context window: " + ctx.lessons.size());
+                        helper.assertTrue(rag.saved.size() == 1 && rag.saved.get(0).startsWith("[cora-lessons] ") && rag.saved.get(0).contains("wrong_action"), "the lesson was not saved to cora-lessons: " + rag.saved);
+                        helper.assertTrue(cap.has("[Cora Lesson] I will remember"), "the lesson was not announced: " + cap.lines);
+                        var found = com.nkaralus.airship.cora.CoraCorrection.lessonsFor("put diamonds in the box I used last").join();
+                        helper.assertTrue(found.size() == 1 && found.get(0).contains("Transferred 16x"), "the lesson is not found before planning: " + found);
+                    } finally {
+                        level.removeBlock(chestPos, false);
+                        resetHarness();
+                        resetAgentHooks();
+                    }
+                })
+                .thenSucceed();
+    }
+
+    /** What counts as a correction: "wrong", "undo", "stop" while working, "no, do X instead"; never "stop the ship", "no problem" or a plain "stop" with nothing going on. */
+    @GameTest(template = "empty")
+    public static void coraRecognisesCorrectionsAndNothingElse(GameTestHelper helper) {
+        var parse = (java.util.function.BiFunction<String, Boolean, com.nkaralus.airship.cora.CoraCorrection.Parsed>) com.nkaralus.airship.cora.CoraCorrection::parse;
+        for (String yes : new String[]{"wrong", "that was wrong, put them back", "undo", "undo that", "Cora, stop that", "no, put them in the barrel instead", "that's not what I asked"}) {
+            helper.assertTrue(parse.apply(yes, false).correction(), "'" + yes + "' should be a correction");
+        }
+        helper.assertTrue(parse.apply("stop", true).correction() && !parse.apply("stop", false).correction(), "a bare 'stop' is a correction only while Cora is working");
+        for (String no : new String[]{"stop the ship", "all stop", "no problem", "note the cannon jams", "how are you", "build a tower", "turn left"}) {
+            helper.assertTrue(!parse.apply(no, true).correction(), "'" + no + "' must not be a correction");
+        }
+        var instead = parse.apply("no, put them in the barrel instead", false);
+        helper.assertTrue("put them in the barrel".equals(instead.redo()) && "put them in the barrel".equals(instead.rule()), "'no, do X instead' should do X: " + instead);
+        helper.assertTrue(parse.apply("that was wrong, put them back", false).redo() == null, "'put them back' is an undo, not a new task");
+        helper.succeed();
     }
 }

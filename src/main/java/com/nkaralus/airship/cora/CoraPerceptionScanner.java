@@ -20,6 +20,11 @@ public final class CoraPerceptionScanner {
     private CoraPerceptionScanner() {}
 
     public static String scanWorldView(ServerPlayer player, CoraContextWindow ctx) {
+        return scanWorldView(player, ctx, java.util.List.of());
+    }
+
+    /** The world as Cora reads it each turn: what the player sees, their last opened container, their last actions, Cora's plan so far and the lessons that apply. */
+    public static String scanWorldView(ServerPlayer player, CoraContextWindow ctx, java.util.List<String> lessons) {
         Map<String, Object> view = new LinkedHashMap<>();
         if (player != null) {
             view.put("player_pos", new double[]{player.getX(), player.getY(), player.getZ()});
@@ -42,7 +47,16 @@ public final class CoraPerceptionScanner {
                 view.put("airship", shipInfo);
             }
         }
-        view.put("context", ctx);
+        if (player != null) {
+            CoraContextWindow.PlayerState state = ctx.state(player.getUUID());
+            view.put("last_opened_container", state.last_opened_container);
+            view.put("recent_player_actions", state.recent_player_actions);
+            view.put("current_plan", state.current_plan);
+        }
+        if (!lessons.isEmpty()) {
+            view.put("lessons", lessons);
+        }
+        view.put("context", ctx.promptView());
         return GSON.toJson(view);
     }
 }

@@ -113,6 +113,17 @@ public class CoraBotEntity extends Mob {
         return goal != null;
     }
 
+    /** Where she was sent (null when she is not on an errand). */
+    @javax.annotation.Nullable
+    public Vec3 getGoal() {
+        return goal;
+    }
+
+    /** Whether she has reached the place she was sent to (the errand's hover has begun). */
+    public boolean hasArrived() {
+        return goal != null && position().distanceToSqr(goal) < 0.36;
+    }
+
     /** Drops an errand: she goes back to circling her owner (FOLLOW_PLAYER). */
     public void clearGoal() {
         goal = null;

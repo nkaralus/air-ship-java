@@ -58,13 +58,15 @@ public final class CoraAgentLoop {
             "PLACE_BLOCK", "BREAK_BLOCK", "FILL_OR_BUILD", "USE_BLOCK_OR_ITEM", "OPEN_AND_TRANSFER",
             "MOVE_TO", "FOLLOW_PLAYER", "SWITCH_FORM",
             "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
-            "INTERACT_ENTITY", "RAG_AND_TASKS", "DONE", "NONE");
+            "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION", "DONE", "NONE");
+    /** Tools that work on the plan itself (undo, learn): they are not steps of it. */
+    static final Set<String> META_TOOLS = Set.of("UNDO_LAST_STEP", "LEARN_CORRECTION");
     /** Every tool name that is accepted: the canonical ones plus the older names (kept so saved frames and older prompts keep working). */
     public static final Set<String> ALLOWED_TOOLS = Set.of(
             "PLACE_BLOCK", "BREAK_BLOCK", "FILL_OR_BUILD", "USE_BLOCK_OR_ITEM", "OPEN_AND_TRANSFER",
             "MOVE_TO", "FOLLOW_PLAYER", "SWITCH_FORM",
             "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
-            "INTERACT_ENTITY", "RAG_AND_TASKS", "DONE", "NONE",
+            "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION", "DONE", "NONE",
             "HELM_COMMAND", "USE_OR_OPEN_TARGET", "TASK_MANAGE", "SAVE_OR_SEARCH_RAG"
     );
     public static final String GEMMA_HOST = "127.0.0.1:8081";
@@ -91,6 +93,8 @@ public final class CoraAgentLoop {
         public String reply = "";
         /** The request is complete: do not ask the model for another step. */
         public boolean done = true;
+        /** The harness step this frame runs as (not part of the JSON contract). */
+        public transient CoraStepHarness.Step step;
     }
 
     // ------------------------------------------------------------------------------------------------ the JSON contracts
@@ -172,7 +176,7 @@ public final class CoraAgentLoop {
             + "BREAK_BLOCK {} breaks the block the player looks at (or x,y,z / dx,dy,dz); "
             + "FILL_OR_BUILD {\"block_id\":\"minecraft:glass\",\"shape\":\"line|tower|wall|floor|box\",\"length\":4,\"width\":4,\"height\":3,\"direction\":\"north|south|east|west|up|down\",\"hollow\":false} at most 64 blocks per request; "
             + "USE_BLOCK_OR_ITEM {\"target\":\"block|item|helm|emitter\"} right-clicks the block looked at, the held item, takes the helm, or docks at the holo emitter; "
-            + "OPEN_AND_TRANSFER {\"action\":\"inspect|take|deposit|equip|unequip\",\"item\":\"cobblestone\",\"count\":8,\"to\":\"player|cora\"} works with the nearest chest or barrel; "
+            + "OPEN_AND_TRANSFER {\"action\":\"inspect|take|deposit|equip|unequip\",\"item\":\"cobblestone\",\"count\":8,\"to\":\"player|cora\"} works with the nearest chest or barrel; add \"container\":\"last\" for the box the player used last, or \"direction\":\"PLAYER_TO_CONTAINER|CONTAINER_TO_PLAYER\"; "
             + "MOVE_TO {\"x\":0,\"y\":0,\"z\":0} or {\"target\":\"player|crosshair|emitter\"} flies you there; FOLLOW_PLAYER {} comes back to the player; "
             + "SWITCH_FORM {\"form\":\"HOLOGRAM|DRONE\"}; "
             + "HELM_SET (player at the helm; give ONLY the keys the request needs, never all of them) with keys: altitude (a number: fly to that height), "
@@ -685,6 +689,91 @@ public final class CoraAgentLoop {
         }
     }
 
+    // ------------------------------------------------------------------------------------------------ lessons (Mule RAG, source cora-lessons)
+
+    /** The body saved to Mule: Cora's mind, channel house_rule, source cora-lessons, body "[cora-lessons] {json}". */
+    public static String lessonPayload(CoraContextWindow.Lesson lesson) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", "house_rule");
+        body.addProperty("body", "[cora-lessons] " + GSON.toJson(lesson));
+        body.addProperty("source", "cora-lessons");
+        body.addProperty("importance", 2.0);
+        return body.toString();
+    }
+
+    /** Saves a lesson to Mule RAG namespace cora-lessons (async; false when Mule is not there). */
+    public static CompletableFuture<Boolean> saveLesson(CoraContextWindow.Lesson lesson) {
+        return rag.save("[cora-lessons] " + GSON.toJson(lesson));
+    }
+
+    /** What Mule RAG remembers as lessons for this request: one sentence each, best keyword match first. Empty when Mule is offline. */
+    public static CompletableFuture<List<String>> searchLessons(String request) {
+        return rag.search("cora-lessons").handle((summary, err) -> err != null || summary == null ? List.<String>of() : lessonsFromSummary(summary, request));
+    }
+
+    /** Lessons carried in a RAG summary line ("[cora-lessons] {json}" fragments), ranked by shared words with the request. */
+    static List<String> lessonsFromSummary(String summary, String request) {
+        List<String> out = new ArrayList<>();
+        Matcher m = Pattern.compile("\\[cora-lessons\\]\\s*(\\{.*?\\})").matcher(summary);
+        while (m.find() && out.size() < CoraCorrection.LESSONS_PER_PROMPT) {
+            try {
+                CoraContextWindow.Lesson l = GSON.fromJson(m.group(1), CoraContextWindow.Lesson.class);
+                if (l != null && l.corrected_rule != null && !l.corrected_rule.isBlank()) {
+                    out.add(l.asSentence());
+                }
+            } catch (RuntimeException ignored) {
+                // a lesson that does not parse is skipped
+            }
+        }
+        return out;
+    }
+
+    /** LEARN_CORRECTION: the model records a rule itself ({"wrong_action":..., "corrected_rule":...}). */
+    private static String learn(ToolFrame frame, CoraContextWindow ctx, @Nullable ServerPlayer player) {
+        String rule = CoraWorldExecutor.text(frame.args, "corrected_rule");
+        if (rule.isBlank()) {
+            return "Blocked: a lesson needs a corrected_rule";
+        }
+        UUID key = player != null ? player.getUUID() : new UUID(0L, 0L);
+        CoraContextWindow.Lesson lesson = new CoraContextWindow.Lesson(ctx.state(key).last_request, CoraWorldExecutor.text(frame.args, "wrong_action"), rule, 0);
+        ctx.addLesson(lesson);
+        saveLesson(lesson);
+        return "Learned: " + lesson.asSentence();
+    }
+
+    /**
+     * An obvious multi-step command without the model: "put the diamonds from my inventory in the box I used last" is two steps, fly to that box, then
+     * transfer into it. Returns one frame (or none) for everything else: fallbackFrame covers those.
+     */
+    public static List<ToolFrame> fallbackPlan(String userText, ServerLevel level, @Nullable ServerPlayer player) {
+        if (userText == null || userText.isBlank()) {
+            return List.of();
+        }
+        String m = userText.trim().toLowerCase(Locale.ROOT).replaceAll("[.!?]+$", "").replaceAll("^(hey |ok |okay )?(cora[ ,]+)?(please )?", "");
+        boolean last = m.contains("box i used") || m.contains("chest i used") || m.contains("used last") || m.contains("that chest") || m.contains("that box")
+                || m.contains("last chest") || m.contains("last box") || m.contains("last container");
+        Matcher mv = Pattern.compile("^(put|store|move|drop|deposit|take|get|grab|bring)\\s+(?:(\\d+|all)\\s+)?(?:of\\s+)?(?:the\\s+|my\\s+)?([a-z_ ]+?)\\s+(?:from|in|into|to|out of)\\b.*").matcher(m);
+        if (!last || !mv.find()) {
+            return List.of();
+        }
+        boolean take = Set.of("take", "get", "grab", "bring").contains(mv.group(1)) || m.contains("out of") || m.contains("from the box") || m.contains("from that");
+        String item = mv.group(3).trim().replaceAll("\\b(items?|stuff|things|inventory)\\b", "").trim();
+        String id = blockFromWords(item);
+        String itemId = id != null ? id : (item.contains(":") ? item : "minecraft:" + item.replace(' ', '_').replaceAll("s$", ""));
+        if (item.contains("diamond")) {
+            itemId = "minecraft:diamond";
+        }
+        ToolFrame move = frame("MOVE_TO", "Going to the box you used.", "target", "container");
+        ToolFrame transfer = frame("OPEN_AND_TRANSFER", "Done.", "action", take ? "take" : "deposit", "item", itemId, "container", "last");
+        transfer.args.addProperty("count", mv.group(2) == null || mv.group(2).equals("all") ? "all" : mv.group(2));
+        transfer.args.addProperty("direction", take ? "CONTAINER_TO_PLAYER" : "PLAYER_TO_CONTAINER");
+        move.done = false;
+        transfer.done = true;
+        move.thought = "Fly to the container the player used last";
+        transfer.thought = take ? "Take the items out of that container" : "Put the items into that container";
+        return List.of(move, transfer);
+    }
+
     // ------------------------------------------------------------------------------------------------ executing a frame
 
     /** Mule RAG: search and save, off the server thread. */
@@ -811,6 +900,8 @@ public final class CoraAgentLoop {
             case "FIRE_BROADSIDE" -> CoraWorldExecutor.fireBroadside(CoraWorldExecutor.shipOf(player), player, CoraWorldExecutor.text(args, "side"));
             case "REPAIR_SHIP_HULL" -> CoraWorldExecutor.repairHull(CoraWorldExecutor.nearestShip(level, player));
             case "INTERACT_ENTITY" -> CoraWorldExecutor.interactEntity(level, player, args);
+            case "UNDO_LAST_STEP" -> player == null ? "Blocked: there is no player" : CoraStepHarness.undoLast(player.getUUID(), level, player).text();
+            case "LEARN_CORRECTION" -> learn(frame, ctx, player);
             case "DONE" -> "Loop complete: " + frame.reply;
             case "NONE" -> "No action";
             default -> CoraActionRouter.routeAction(frame.tool, looseText(args), bot, ctx, player);
@@ -902,10 +993,19 @@ public final class CoraAgentLoop {
         int steps;
         String lastReply = "";
         String lastSignature = "";
-        /** Gemma's plan, when it made one: Qwen carries it out. */
+        /** Gemma's plan (or the keyword parser's), when there is one: its steps are carried out one at a time, in order. */
         @Nullable
         Plan plan;
         int planIndex;
+        /** What the player taught Cora about requests like this one (see CoraCorrection). */
+        List<String> lessons = List.of();
+        /** The player corrected Cora: nothing this run still has in flight may act. */
+        volatile boolean cancelled;
+        /** A step did not achieve its goal: the run stopped there. */
+        boolean failed;
+        boolean planBegun;
+        /** The server tick the last step ran at: the next one waits CoraStepHarness.STEP_INTERVAL_TICKS after it. */
+        long lastStepTick = Long.MIN_VALUE / 2;
 
         Run(CommandSourceStack src, String userText, boolean speak) {
             this.src = src;
@@ -921,14 +1021,51 @@ public final class CoraAgentLoop {
         }
     }
 
+    private static final java.util.Map<UUID, Run> ACTIVE = new ConcurrentHashMap<>();
+
+    /** Whether Cora has a request running (or a plan step waiting) for this player. */
+    public static boolean isWorking(UUID player) {
+        return ACTIVE.containsKey(player) || CoraStepHarness.isWorking(player);
+    }
+
+    /** Halts whatever Cora is doing for this player right now: model answers still in flight are ignored, no scheduled step runs. Returns whether something was running. */
+    public static boolean cancelActive(UUID player, String reason) {
+        Run run = ACTIVE.remove(player);
+        BUSY.remove(player);
+        if (run != null) {
+            run.cancelled = true;
+        }
+        CoraStepHarness.cancel(player, reason);
+        return run != null;
+    }
+
     /** Starts one turn of the loop for whoever ran the command. Server thread; returns at once, the rest follows the models' answers. */
     public static void start(CommandSourceStack src, String userText, boolean speak) {
         Run run = new Run(src, userText, speak);
+        CoraCorrection.Parsed correction = CoraCorrection.parse(userText, isWorking(run.key));
+        if (correction.correction()) {
+            CoraCorrection.handle(src, run.player, userText, correction, speak);       // halts at once: no model is consulted about a correction
+            return;
+        }
         if (!BUSY.add(run.key)) {
             src.sendSuccess(() -> Component.literal("[Cora] One moment, I am still working on your last request."), false);
             return;
         }
-        if (needsPlanning(userText) && gemmaWanted()) {
+        ACTIVE.put(run.key, run);
+        CompletableFuture<List<String>> lessons = CoraCorrection.lessonsFor(userText);   // how the player likes things done, before anything is planned
+        if (lessons.isDone()) {
+            begin(run, lessons.join());
+        } else {
+            lessons.whenComplete((list, err) -> run.server.execute(() -> begin(run, err != null ? List.of() : list)));
+        }
+    }
+
+    private static void begin(Run run, List<String> lessons) {
+        if (run.cancelled) {
+            return;
+        }
+        run.lessons = lessons;
+        if (needsPlanning(run.userText) && gemmaWanted()) {
             askGemma(run);
         } else {
             ask(run);
@@ -939,12 +1076,36 @@ public final class CoraAgentLoop {
         run.src.sendSuccess(() -> Component.literal(line), false);
     }
 
+    /** The first real step of a request starts its plan record (so an undo request still finds the previous plan until then). */
+    private static void ensurePlanBegun(Run run) {
+        if (!run.planBegun) {
+            run.planBegun = true;
+            CoraStepHarness.beginPlan(run.key, CoraMuleBridge.context(), run.userText);
+        }
+    }
+
+    /** Records a plan's steps (PENDING) in the context window, Step 1..N, before any of them runs. */
+    private static void registerPlan(Run run, Plan plan) {
+        ensurePlanBegun(run);
+        for (ToolFrame f : plan.steps) {
+            f.step = CoraStepHarness.addStep(run.key, CoraMuleBridge.context(), f.tool, f.args, f.thought);
+        }
+    }
+
+    private static void announcePlan(Run run, Plan plan) {
+        StringBuilder line = new StringBuilder("[Cora Plan] ");
+        for (int i = 0; i < plan.steps.size(); i++) {
+            line.append(i == 0 ? "" : " -> ").append(i + 1).append(". ").append(plan.steps.get(i).tool);
+        }
+        say(run, line.toString());
+    }
+
     // ---- tier 1: Gemma plans
 
     private static void askGemma(Run run) {
         try {
             say(run, "[Cora] Thinking it through with Gemma...");
-            String worldView = CoraPerceptionScanner.scanWorldView(run.player, CoraMuleBridge.context());
+            String worldView = CoraPerceptionScanner.scanWorldView(run.player, CoraMuleBridge.context(), run.lessons);
             String request = buildPlanRequest(worldView, run.userText, true);          // fold_system: Gemma has no system role
             CoraMuleBridge.gemmaTransport().send(request).handle((resp, err) -> {
                 run.server.execute(() -> onGemma(run, resp, err));
@@ -956,6 +1117,9 @@ public final class CoraAgentLoop {
     }
 
     private static void onGemma(Run run, @Nullable CoraMuleBridge.BrainResponse resp, @Nullable Throwable err) {
+        if (run.cancelled) {
+            return;
+        }
         try {
             if (err != null || resp == null || resp.status() / 100 != 2) {
                 gemmaUnavailable(run);
@@ -982,11 +1146,8 @@ public final class CoraAgentLoop {
                 return;
             }
             run.plan = plan;
-            StringBuilder line = new StringBuilder("[Cora Plan] ");
-            for (int i = 0; i < plan.steps.size(); i++) {
-                line.append(i == 0 ? "" : " -> ").append(i + 1).append(". ").append(plan.steps.get(i).tool);
-            }
-            say(run, line.toString());
+            registerPlan(run, plan);
+            announcePlan(run, plan);
             ask(run);                                                                   // tier 2: Qwen drives the plan
         } catch (RuntimeException e) {
             AirshipMod.LOGGER.warn("/cora planning failed", e);
@@ -1005,12 +1166,15 @@ public final class CoraAgentLoop {
         ask(run);
     }
 
-    // ---- tier 2: Qwen drives (alone for simple requests, or carrying out Gemma's plan)
+    // ---- tier 2: Qwen drives (alone for simple requests, or carrying out a plan)
 
     private static void ask(Run run) {
+        if (run.cancelled) {
+            return;
+        }
         try {
             CoraContextWindow ctx = CoraMuleBridge.context();
-            String worldView = CoraPerceptionScanner.scanWorldView(run.player, ctx);
+            String worldView = CoraPerceptionScanner.scanWorldView(run.player, ctx, run.lessons);
             JsonArray plan = run.plan != null && run.steps == 0 ? run.plan.toJson() : null;
             String request = buildRequest(worldView, run.userText, run.history, plan);
             CoraMuleBridge.brainTransport().send(request).handle((resp, err) -> {
@@ -1023,6 +1187,9 @@ public final class CoraAgentLoop {
     }
 
     private static void onModel(Run run, @Nullable CoraMuleBridge.BrainResponse resp, @Nullable Throwable err) {
+        if (run.cancelled) {
+            return;
+        }
         try {
             if (err != null || resp == null || resp.status() / 100 != 2) {
                 offline(run, resp, err);
@@ -1052,14 +1219,30 @@ public final class CoraAgentLoop {
         } catch (RuntimeException e) {
             AirshipMod.LOGGER.warn("/cora agent loop failed", e);
             run.src.sendFailure(Component.literal("[Cora] I lost my train of thought (" + e.getClass().getSimpleName() + "); details are in the log."));
+            ACTIVE.remove(run.key, run);
             BUSY.remove(run.key);
         }
     }
 
-    /** Qwen did not answer: carry on with Gemma's plan directly when there is one, else say so by name and still act on an obvious command. */
+    /** Qwen did not answer: carry on with the plan directly when there is one, else say so by name and still act on an obvious command. */
     private static void offline(Run run, @Nullable CoraMuleBridge.BrainResponse resp, @Nullable Throwable err) {
+        if (run.cancelled) {
+            return;
+        }
+        if (run.plan == null && run.steps == 0) {
+            List<ToolFrame> fallback = fallbackPlan(run.userText, run.level(), run.player);
+            if (fallback.size() > 1) {                                                  // an obvious multi-step command: the keyword parser's plan
+                Plan plan = new Plan();
+                plan.steps.addAll(fallback);
+                plan.reply = "Done.";
+                run.plan = plan;
+                registerPlan(run, plan);
+                say(run, offlineLine(run, resp, err) + " I will act on your words directly.");
+                announcePlan(run, plan);
+            }
+        }
         if (run.plan != null && run.planIndex < run.plan.steps.size()) {
-            if (run.planIndex == 0) {
+            if (run.planIndex == 0 && run.lessons != null && !run.plan.reply.equals("Done.")) {
                 say(run, "[Cora] (Qwen on :8082 is not answering; running Gemma's plan directly.)");
             }
             ToolFrame step = run.plan.steps.get(run.planIndex);
@@ -1067,16 +1250,14 @@ public final class CoraAgentLoop {
             process(run, step);
             return;
         }
-        boolean warming = resp != null && resp.status() == 503 || CoraMuleBridge.brainWarmingUp();
-        String line = resp != null && resp.status() != 503
-                ? "[Cora] My brain at " + CoraMuleBridge.BRAIN_HOST + " answered HTTP " + resp.status() + "."
-                : CoraMuleBridge.offlineLine(warming, err);
+        String line = offlineLine(run, resp, err);
         ToolFrame fallback = run.steps == 0 && run.plan == null ? fallbackFrame(run.userText) : null;
         if (fallback == null) {
             say(run, line);
             if (run.plan != null && !run.lastReply.isBlank()) {
                 finish(run);
             } else {
+                ACTIVE.remove(run.key, run);
                 BUSY.remove(run.key);
             }
             return;
@@ -1085,7 +1266,35 @@ public final class CoraAgentLoop {
         process(run, fallback);
     }
 
+    private static String offlineLine(Run run, @Nullable CoraMuleBridge.BrainResponse resp, @Nullable Throwable err) {
+        boolean warming = resp != null && resp.status() == 503 || CoraMuleBridge.brainWarmingUp();
+        return resp != null && resp.status() != 503
+                ? "[Cora] My brain at " + CoraMuleBridge.BRAIN_HOST + " answered HTTP " + resp.status() + "."
+                : CoraMuleBridge.offlineLine(warming, err);
+    }
+
+    /** The step record this frame runs as: its plan step when it has one, else a new step of the request's plan. */
+    private static CoraStepHarness.Step stepFor(Run run, ToolFrame frame) {
+        CoraContextWindow ctx = CoraMuleBridge.context();
+        CoraStepHarness.Step step = frame.step;
+        if (step == null && run.plan != null && run.planIndex < run.plan.steps.size()) {
+            step = run.plan.steps.get(run.planIndex).step;                              // Qwen's frame carries out the plan's next step
+        }
+        if (step == null) {
+            ensurePlanBegun(run);
+            step = CoraStepHarness.addStep(run.key, ctx, frame.tool, frame.args, frame.thought);
+        } else {
+            step.record.tool = frame.tool;                                              // the record says what was really done
+            step.record.args = frame.args.deepCopy();
+        }
+        frame.step = step;
+        return step;
+    }
+
     private static void process(Run run, ToolFrame frame) {
+        if (run.cancelled) {
+            return;
+        }
         run.steps++;
         if (run.player != null) {
             CoraMuleBridge.showMood(run.player, CoraActionRouter.normalizeMood(frame.mood));
@@ -1099,31 +1308,59 @@ public final class CoraAgentLoop {
             afterTool(run, frame, null);
             return;
         }
+        if (META_TOOLS.contains(frame.tool)) {                                          // undo / learn work on the plan, they are not steps of it
+            ServerLevel level = run.level();
+            String result = executeTool(frame, level, run.player, run.player != null ? CoraCompanions.findDrone(level, run.player) : null, CoraMuleBridge.context(), run.budget);
+            afterTool(run, frame, result);
+            return;
+        }
+        CoraStepHarness.Step step = stepFor(run, frame);
+        // never more than one step a second: this one waits until STEP_INTERVAL_TICKS after the last one began
+        long wait = Math.max(0L, run.lastStepTick + CoraStepHarness.STEP_INTERVAL_TICKS - run.server.getTickCount());
+        CoraStepHarness.schedule(run.server, run.key, step, wait, () -> runTool(run, frame), result -> {
+            run.lastStepTick = step.record.ran_at_tick;
+            afterTool(run, frame, result);
+        });
+    }
+
+    /** Runs a step's tool; a flight is not finished until Cora has really arrived (that is its physical outcome). */
+    private static CompletableFuture<String> runTool(Run run, ToolFrame frame) {
         ServerLevel level = run.level();
         CoraBotEntity bot = run.player != null ? CoraCompanions.findDrone(level, run.player) : null;
         CompletableFuture<String> result = executeToolAsync(frame, level, run.player, bot, CoraMuleBridge.context(), run.budget);
-        if (result.isDone()) {
-            afterTool(run, frame, result.join());
-        } else {
-            result.whenComplete((r, e) -> run.server.execute(() -> afterTool(run, frame, e != null ? "Blocked: " + e.getClass().getSimpleName() : r)));
+        if (frame.tool.equals("MOVE_TO") && bot != null && result.isDone() && result.join().startsWith("Flying to") && bot.getGoal() != null) {
+            String where = result.join().substring("Flying to ".length());
+            return CoraStepHarness.awaitArrival(run.server, bot, bot.position().distanceTo(bot.getGoal()), "Moved to " + where);
         }
+        return result;
     }
 
-    /** On the server thread, once a step's tool has finished (or there was none): log it, show the reply, and go on or finish. */
+    /** On the server thread, once a step has finished (or there was none): log it, show the reply, and go on, stop, or finish. */
     private static void afterTool(Run run, ToolFrame frame, @Nullable String result) {
+        if (run.cancelled) {
+            return;
+        }
         try {
-            if (result != null) {
+            boolean acts = result != null;
+            if (acts) {
                 CoraMuleBridge.context().recordAction(frame.tool, frame.args.toString(), result);
                 say(run, "[Cora Action] " + frame.tool + ": " + result);
                 if (run.plan != null) {
                     run.planIndex++;
+                }
+                if (CoraStepHarness.failed(result)) {                                   // a step that did not achieve its goal stops the plan: no blind carrying on
+                    run.failed = true;
+                    CoraStepHarness.cancel(run.key, "the previous step failed");
+                    run.lastReply = "I had to stop at step " + run.steps + ": " + result.replaceFirst("^Blocked: ?", "");
+                    say(run, "[Cora] " + run.lastReply);
+                    finish(run);
+                    return;
                 }
             }
             if (!frame.reply.isBlank()) {
                 say(run, "[Cora] " + frame.reply);
                 run.lastReply = frame.reply;
             }
-            boolean acts = result != null;
             String signature = frame.tool + frame.args;
             boolean planDone = run.plan == null || run.planIndex >= run.plan.steps.size();
             boolean finished = !acts || run.steps >= MAX_AGENT_STEPS || signature.equals(run.lastSignature)
@@ -1142,14 +1379,16 @@ public final class CoraAgentLoop {
         } catch (RuntimeException e) {
             AirshipMod.LOGGER.warn("/cora agent loop failed after a tool", e);
             run.src.sendFailure(Component.literal("[Cora] I lost my train of thought (" + e.getClass().getSimpleName() + "); details are in the log."));
+            ACTIVE.remove(run.key, run);
             BUSY.remove(run.key);
         }
     }
 
     private static void finish(Run run) {
+        ACTIVE.remove(run.key, run);
         BUSY.remove(run.key);
         String reply = !run.lastReply.isBlank() ? run.lastReply : run.plan != null ? run.plan.reply : "";
-        boolean planFinished = run.plan != null && run.planIndex >= run.plan.steps.size() && !run.plan.reply.isBlank();
+        boolean planFinished = !run.failed && run.plan != null && run.planIndex >= run.plan.steps.size() && !run.plan.reply.isBlank();
         if (planFinished) {
             reply = run.plan.reply;                                   // the planner's own summary closes a plan; the step replies were progress narration
         }

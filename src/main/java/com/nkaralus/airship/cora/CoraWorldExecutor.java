@@ -6,6 +6,10 @@ import com.google.gson.JsonObject;
 import com.nkaralus.airship.entity.AirshipEntity;
 import com.nkaralus.airship.ship.ShipCommand;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -38,6 +42,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
 
 /**
  * Real in-world actuator for Cora on the 20 TPS server thread (`server.execute(...)`).
@@ -98,6 +105,42 @@ public final class CoraWorldExecutor {
             }
             left--;
             return true;
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ undo
+
+    /** One reversible effect of a step. {@code run} undoes it and says what it did, or throws {@link IllegalStateException} with the reason it cannot. */
+    public interface Undo {
+        String run(ServerLevel level, @Nullable ServerPlayer player);
+    }
+
+    /** What the tools of one step registered while it ran (see {@link #recording}). The harness keeps it so a correction can undo the step. */
+    public static final class UndoLog {
+        public final List<Undo> undos = new ArrayList<>();
+    }
+
+    private static final ThreadLocal<UndoLog> UNDO_LOG = new ThreadLocal<>();
+
+    /** Runs a step's tool with an undo log attached: everything reversible it does registers its inverse. Server thread only. */
+    public static <T> T recording(UndoLog log, java.util.function.Supplier<T> action) {
+        UndoLog previous = UNDO_LOG.get();
+        UNDO_LOG.set(log);
+        try {
+            return action.get();
+        } finally {
+            if (previous == null) {
+                UNDO_LOG.remove();
+            } else {
+                UNDO_LOG.set(previous);
+            }
+        }
+    }
+
+    static void recordUndo(Undo undo) {
+        UndoLog log = UNDO_LOG.get();
+        if (log != null) {
+            log.undos.add(undo);
         }
     }
 
@@ -188,7 +231,7 @@ public final class CoraWorldExecutor {
 
     // ------------------------------------------------------------------------------------------------ blocks
 
-    /** Places one block, or returns why not (null = placed). Never overwrites a block that is not air or replaceable. */
+    /** Places one block, or returns why not (null = placed). Never overwrites a block that is not air or replaceable. Registers its undo. */
     @Nullable
     private static String tryPlace(ServerLevel level, @Nullable ServerPlayer actor, BlockPos pos, Block block) {
         String why = denied(level, actor, pos);
@@ -201,7 +244,18 @@ public final class CoraWorldExecutor {
         }
         FakePlayer fp = FakePlayerFactory.getMinecraft(level);
         fp.setPos(pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5);
-        return level.setBlockAndUpdate(pos, block.defaultBlockState()) ? null : "the world refused the block";
+        if (!level.setBlockAndUpdate(pos, block.defaultBlockState())) {
+            return "the world refused the block";
+        }
+        BlockPos at = pos.immutable();
+        recordUndo((lvl, pl) -> {
+            if (!lvl.getBlockState(at).is(block)) {
+                throw new IllegalStateException("the placed block at " + at(at) + " was changed since");
+            }
+            lvl.setBlock(at, existing, 3);                                     // no drops: the block came from nothing, it goes back to nothing
+            return "removed the " + BuiltInRegistries.BLOCK.getKey(block) + " I placed at " + at(at);
+        });
+        return null;
     }
 
     public static String placeBlock(ServerLevel level, ServerPlayer actor, BlockPos pos, String blockId) {
@@ -228,11 +282,39 @@ public final class CoraWorldExecutor {
         if (why != null) {
             return "Blocked: " + why + " (" + at(pos) + ")";
         }
+        BlockState previous = level.getBlockState(pos);
+        BlockEntity entity = level.getBlockEntity(pos);
+        CompoundTag entityTag = entity != null ? entity.saveWithFullMetadata(level.registryAccess()) : null;     // a chest's contents come back with the chest
+        AABB around = new AABB(pos).inflate(3.0);
+        Set<UUID> droppedBefore = level.getEntitiesOfClass(ItemEntity.class, around).stream().map(Entity::getUUID).collect(Collectors.toSet());
         FakePlayer fp = FakePlayerFactory.getMinecraft(level);
         boolean ok = fp.gameMode.destroyBlock(pos);
-        return ok
-                ? "Broke block at " + at(pos)
-                : "Blocked: could not break at " + at(pos);
+        if (!ok) {
+            return "Blocked: could not break at " + at(pos);
+        }
+        List<UUID> drops = level.getEntitiesOfClass(ItemEntity.class, around).stream().map(Entity::getUUID).filter(id -> !droppedBefore.contains(id)).toList();
+        BlockPos at = pos.immutable();
+        recordUndo((lvl, pl) -> {
+            List<ItemEntity> alive = new ArrayList<>();
+            for (UUID id : drops) {
+                if (lvl.getEntity(id) instanceof ItemEntity item && item.isAlive()) {
+                    alive.add(item);
+                } else {
+                    throw new IllegalStateException("what the " + BuiltInRegistries.BLOCK.getKey(previous.getBlock()) + " dropped was picked up, so it cannot be restored without duplicating items");
+                }
+            }
+            if (!lvl.getBlockState(at).isAir()) {
+                throw new IllegalStateException("something has been built at " + at(at) + " since");
+            }
+            alive.forEach(Entity::discard);                                      // the drops go back into the block, not into the world twice
+            lvl.setBlock(at, previous, 3);
+            BlockEntity restored = lvl.getBlockEntity(at);
+            if (restored != null && entityTag != null) {
+                restored.loadWithComponents(entityTag, lvl.registryAccess());
+            }
+            return "restored the " + BuiltInRegistries.BLOCK.getKey(previous.getBlock()) + " at " + at(at);
+        });
+        return "Broke block at " + at(pos);
     }
 
     /** PLACE_BLOCK with the request's block budget. */
@@ -498,16 +580,50 @@ public final class CoraWorldExecutor {
         return level.hasChunkAt(pos) ? HopperBlockEntity.getContainerAt(level, pos) : null;
     }
 
-    /** The container Cora works with: x/y/z, else the one in the crosshair, else the nearest chest / barrel / furnace within {@link #CONTAINER_REACH}. */
+    /** The container the player opened last (remembered by PlayerInteractionMemory), if it is in this dimension and still holds items; else null. */
+    @Nullable
+    public static BlockPos lastOpenedContainer(ServerLevel level, @Nullable ServerPlayer player) {
+        if (player == null) {
+            return null;
+        }
+        CoraContextWindow.BlockRef ref = CoraMuleBridge.context().state(player.getUUID()).last_opened_container;
+        if (ref == null || ref.pos == null || ref.pos.length < 3 || !level.dimension().location().toString().equals(ref.dimension)) {
+            return null;
+        }
+        BlockPos pos = new BlockPos(ref.pos[0], ref.pos[1], ref.pos[2]);
+        return containerAt(level, pos) != null ? pos : null;
+    }
+
+    private static boolean wantsLast(JsonObject args) {
+        String which = text(args, "container").trim().toLowerCase(Locale.ROOT);
+        return which.equals("last") || which.equals("last_opened") || which.equals("last_container") || which.equals("that");
+    }
+
+    /** {@code chest [12,68,-4]}: what a container is and where, as the step log and the player see it. */
+    static String label(ServerLevel level, BlockPos pos) {
+        return BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).getPath() + " [" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + "]";
+    }
+
+    /**
+     * The container Cora works with: x/y/z; else {@code "container": "last"} (the one the player opened last, no guessing); else the one in the crosshair;
+     * else the one the player opened last (what "that chest" means); else the nearest chest / barrel / furnace within {@link #CONTAINER_REACH}.
+     */
     @Nullable
     private static BlockPos findContainer(ServerLevel level, ServerPlayer player, JsonObject args) {
         BlockPos explicit = explicitPos(args, player);
         if (explicit != null) {
             return containerAt(level, explicit) != null ? explicit : null;
         }
+        if (wantsLast(args)) {
+            return lastOpenedContainer(level, player);
+        }
         HitResult hit = player.pick(8.0, 0.0f, false);
         if (hit instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK && containerAt(level, bhr.getBlockPos()) != null) {
             return bhr.getBlockPos();
+        }
+        BlockPos last = lastOpenedContainer(level, player);
+        if (last != null) {
+            return last;
         }
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
@@ -541,16 +657,83 @@ public final class CoraWorldExecutor {
         }
     }
 
+    /** Puts a stack into a container or a player's inventory; returns what did NOT fit. */
+    private static ItemStack insert(Container to, ItemStack stack) {
+        if (to instanceof Inventory inventory) {
+            ItemStack rest = stack.copy();
+            inventory.add(rest);
+            return rest;
+        }
+        return HopperBlockEntity.addItem(null, to, stack.copy(), null);
+    }
+
     /**
-     * OPEN_AND_TRANSFER: {@code action} inspect (default) / take / deposit / equip / unequip. {@code item} is an id or name, {@code count} how many
-     * (default 1, at most {@link #MAX_ITEMS_PER_TRANSFER}). equip puts an item from the player's inventory on the player ({@code to}: player, the
-     * default) or in Cora's hand ({@code to}: cora; she keeps it through form changes); unequip gives what Cora holds back to the player.
+     * Moves up to {@code count} items from one container to another: the stacks matching {@code wanted} (an id or name, "" = anything), or exactly
+     * {@code exact} (same item and components, used to undo a transfer). Returns what really moved. What does not fit goes back where it came from, and
+     * if even that fails it is dropped at the player's feet: nothing is ever deleted.
+     */
+    private static List<ItemStack> moveMatching(Container from, Container to, String wanted, int count, @Nullable ItemStack exact, @Nullable ServerPlayer spill) {
+        List<ItemStack> moved = new ArrayList<>();
+        int remaining = count;
+        for (int i = 0; i < from.getContainerSize() && remaining > 0; i++) {
+            ItemStack s = from.getItem(i);
+            boolean wanted1 = exact != null ? !s.isEmpty() && ItemStack.isSameItemSameComponents(s, exact) : matches(s, wanted);
+            if (!wanted1) {
+                continue;
+            }
+            ItemStack part = from.removeItem(i, Math.min(remaining, s.getCount()));
+            int before = part.getCount();
+            ItemStack rest = insert(to, part);
+            int placed = before - rest.getCount();
+            if (placed > 0) {
+                moved.add(part.copyWithCount(placed));
+                remaining -= placed;
+            }
+            if (!rest.isEmpty()) {
+                ItemStack back = insert(from, rest);                               // the destination was full: return the rest
+                if (!back.isEmpty() && spill != null) {
+                    spill.drop(back, false);
+                }
+                break;
+            }
+        }
+        from.setChanged();
+        to.setChanged();
+        return moved;
+    }
+
+    private static int total(List<ItemStack> stacks) {
+        return stacks.stream().mapToInt(ItemStack::getCount).sum();
+    }
+
+    /** {@code 16x minecraft:diamond} or {@code 16x minecraft:diamond, 4x minecraft:iron_ingot}. */
+    private static String describe(List<ItemStack> stacks) {
+        Map<String, Integer> totals = new LinkedHashMap<>();
+        for (ItemStack s : stacks) {
+            totals.merge(itemId(s), s.getCount(), Integer::sum);
+        }
+        return totals.entrySet().stream().map(e -> e.getValue() + "x " + e.getKey()).collect(Collectors.joining(", "));
+    }
+
+    /**
+     * OPEN_AND_TRANSFER: {@code action} inspect (default) / take / deposit / equip / unequip; a transfer can also be given as {@code direction}
+     * PLAYER_TO_CONTAINER (= deposit) or CONTAINER_TO_PLAYER (= take). {@code item} is an id or name, {@code count} how many (default 1, "all" = as many as
+     * there are, at most {@link #MAX_ITEMS_PER_TRANSFER}). The container is x/y/z, or {@code "container": "last"} (the one the player opened last), or by
+     * default the crosshair's, then the player's last, then the nearest. equip puts an item from the player's inventory on the player ({@code to}: player)
+     * or in Cora's hand ({@code to}: cora; she keeps it through form changes); unequip gives what Cora holds back. A transfer reports exactly what moved
+     * ({@code Transferred 16x minecraft:diamond from player inventory into chest [12,68,-4]}) and registers its undo.
      */
     public static String openAndTransfer(ServerLevel level, @Nullable ServerPlayer player, JsonObject args) {
         if (player == null) {
             return "Blocked: there is no player whose inventory I can use";
         }
         String action = text(args, "action").trim().toLowerCase(Locale.ROOT);
+        String direction = text(args, "direction").trim().toUpperCase(Locale.ROOT);
+        if (action.equals("player_to_container") || direction.equals("PLAYER_TO_CONTAINER")) {
+            action = "deposit";
+        } else if (action.equals("container_to_player") || direction.equals("CONTAINER_TO_PLAYER")) {
+            action = "take";
+        }
         if (action.isEmpty()) {
             action = "inspect";
         }
@@ -561,7 +744,8 @@ public final class CoraWorldExecutor {
         }
         BlockPos pos = findContainer(level, player, args);
         if (pos == null) {
-            return "Blocked: no chest, barrel or other container within " + CONTAINER_REACH + " blocks";
+            return wantsLast(args) ? "Blocked: I have not seen you open a container yet (open the chest first)"
+                    : "Blocked: no chest, barrel or other container within " + CONTAINER_REACH + " blocks";
         }
         String why = denied(level, player, pos);
         if (why != null) {
@@ -571,7 +755,8 @@ public final class CoraWorldExecutor {
         if (container == null) {
             return "Blocked: nothing holds items at " + at(pos);
         }
-        String where = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).getPath() + " at " + at(pos);
+        String where = label(level, pos);
+        BlockPos fixed = pos.immutable();
         switch (action) {
             case "inspect" -> {
                 Map<String, Integer> totals = new LinkedHashMap<>();
@@ -594,51 +779,48 @@ public final class CoraWorldExecutor {
                 return sb.append(" (").append(free).append(" of ").append(container.getContainerSize()).append(" slots free)").toString();
             }
             case "take" -> {
-                int moved = 0;
-                String last = "";
-                for (int i = 0; i < container.getContainerSize() && moved < count; i++) {
-                    ItemStack s = container.getItem(i);
-                    if (!matches(s, item)) {
-                        continue;
-                    }
-                    ItemStack part = container.removeItem(i, Math.min(count - moved, s.getCount()));
-                    int n = part.getCount();
-                    last = itemId(part);
-                    giveOrDrop(player, part);
-                    moved += n;
+                List<ItemStack> moved = moveMatching(container, player.getInventory(), item, count, null, player);
+                if (moved.isEmpty()) {
+                    return "Blocked: the " + where + " has no " + (item.isEmpty() ? "items" : item) + " (or your inventory is full)";
                 }
-                container.setChanged();
-                return moved == 0 ? "Blocked: the " + where + " has no " + (item.isEmpty() ? "items" : item) : "Took " + moved + "x " + last + " from the " + where;
+                recordUndo((lvl, pl) -> returnStacks(lvl, pl, fixed, moved, false));
+                return "Transferred " + describe(moved) + " from " + where + " into player inventory";
             }
             case "deposit" -> {
                 String wanted = item.isEmpty() ? itemId(player.getMainHandItem()) : item;
                 if (item.isEmpty() && player.getMainHandItem().isEmpty()) {
                     return "Blocked: name an item to deposit (your hand is empty)";
                 }
-                int moved = 0;
-                String last = "";
-                for (int i = 0; i < player.getInventory().getContainerSize() && moved < count; i++) {
-                    ItemStack s = player.getInventory().getItem(i);
-                    if (!matches(s, wanted)) {
-                        continue;
-                    }
-                    ItemStack part = player.getInventory().removeItem(i, Math.min(count - moved, s.getCount()));
-                    last = itemId(part);
-                    int before = part.getCount();
-                    ItemStack leftover = HopperBlockEntity.addItem(null, container, part, null);
-                    moved += before - leftover.getCount();
-                    giveOrDrop(player, leftover);                              // a full container hands the rest back
-                    if (!leftover.isEmpty()) {
-                        break;
-                    }
+                List<ItemStack> moved = moveMatching(player.getInventory(), container, wanted, count, null, player);
+                if (moved.isEmpty()) {
+                    return "Blocked: nothing deposited (you have no " + wanted + ", or the " + where + " is full)";
                 }
-                container.setChanged();
-                return moved == 0 ? "Blocked: nothing deposited (you have no " + wanted + ", or the " + where + " is full)" : "Deposited " + moved + "x " + last + " into the " + where;
+                recordUndo((lvl, pl) -> returnStacks(lvl, pl, fixed, moved, true));
+                return "Transferred " + describe(moved) + " from player inventory into " + where;
             }
             default -> {
                 return "Blocked: unknown action " + action + " (inspect, take, deposit, equip, unequip)";
             }
         }
+    }
+
+    /** Undo of a transfer: the same stacks go back. {@code wasDeposit}: they went player -> container, so they come back container -> player. */
+    private static String returnStacks(ServerLevel level, @Nullable ServerPlayer player, BlockPos pos, List<ItemStack> moved, boolean wasDeposit) {
+        Container container = containerAt(level, pos);
+        if (container == null || player == null) {
+            throw new IllegalStateException("the container at " + at(pos) + " or the player is gone");
+        }
+        Container from = wasDeposit ? container : player.getInventory();
+        Container to = wasDeposit ? player.getInventory() : container;
+        int returned = 0;
+        for (ItemStack stack : moved) {
+            returned += total(moveMatching(from, to, "", stack.getCount(), stack, player));
+        }
+        if (returned == 0) {
+            throw new IllegalStateException("none of the " + describe(moved) + " are there any more");
+        }
+        return "returned " + returned + "x " + BuiltInRegistries.ITEM.getKey(moved.get(0).getItem())
+                + (wasDeposit ? " from the " + label(level, pos) + " to the player" : " from the player into the " + label(level, pos));
     }
 
     private static String equip(ServerLevel level, ServerPlayer player, boolean unequip, String item, String to) {
@@ -673,6 +855,15 @@ public final class CoraWorldExecutor {
             ItemStack previous = drone.getMainHandItem().copy();
             drone.setItemSlot(EquipmentSlot.MAINHAND, one);
             giveOrDrop(player, previous);
+            recordUndo((lvl, pl) -> {
+                CoraBotEntity d = pl == null ? null : CoraCompanions.findDrone(lvl, pl);
+                if (d == null || !ItemStack.isSameItemSameComponents(d.getMainHandItem(), one)) {
+                    throw new IllegalStateException("Cora no longer holds that item");
+                }
+                d.setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
+                giveOrDrop(pl, one.copy());
+                return "took " + itemId(one) + " back from Cora's hand";
+            });
             return "I am holding " + itemId(one) + " now (it stays with me through dock and follow; ask me to unequip)";
         }
         ItemStack one = player.getInventory().removeItem(slotIndex, 1);
@@ -680,6 +871,14 @@ public final class CoraWorldExecutor {
         ItemStack previous = player.getItemBySlot(slot).copy();
         player.setItemSlot(slot, one);
         giveOrDrop(player, previous);
+        recordUndo((lvl, pl) -> {
+            if (pl == null || !ItemStack.isSameItemSameComponents(pl.getItemBySlot(slot), one)) {
+                throw new IllegalStateException("the " + itemId(one) + " is no longer in your " + slot.getName() + " slot");
+            }
+            pl.setItemSlot(slot, ItemStack.EMPTY);
+            giveOrDrop(pl, one.copy());
+            return "took the " + itemId(one) + " off your " + slot.getName() + " slot";
+        });
         return "Equipped " + itemId(one) + " on you (" + slot.getName() + ")";
     }
 
@@ -698,6 +897,7 @@ public final class CoraWorldExecutor {
             return "Blocked: I am not awake as a drone (use /cora spawn, or /cora follow if I am docked)";
         }
         Vec3 target;
+        String label = null;
         String what = text(args, "target").trim().toLowerCase(Locale.ROOT);
         if (args.has("x") && args.has("y") && args.has("z")) {
             try {
@@ -708,6 +908,13 @@ public final class CoraWorldExecutor {
         } else if (what.equals("crosshair") || what.equals("block")) {
             BlockPos look = crosshairTarget(player, 24.0);
             target = Vec3.atCenterOf(look).add(0.0, 1.5, 0.0);
+        } else if (what.equals("container") || what.equals("last_container") || what.equals("chest")) {
+            BlockPos chest = lastOpenedContainer(level, player);
+            if (chest == null) {
+                return "Blocked: I have not seen you open a container yet";
+            }
+            target = Vec3.atCenterOf(chest).add(0.0, 1.6, 0.0);
+            label = label(level, chest);
         } else if (what.equals("emitter") || what.equals("holo_emitter")) {
             BlockPos emitter = CoraCompanions.nearestEmitter(level, player.blockPosition(), EMITTER_SEARCH_RADIUS);
             if (emitter == null) {
@@ -723,8 +930,17 @@ public final class CoraWorldExecutor {
         if (drone.position().distanceTo(target) > 200.0) {
             return "Blocked: that is more than 200 blocks away";
         }
+        Vec3 from = drone.position();
         drone.flyTo(target, ERRAND_HOLD_TICKS);
-        return "Flying to " + Math.round(target.x) + "," + Math.round(target.y) + "," + Math.round(target.z);
+        recordUndo((lvl, pl) -> {
+            CoraBotEntity d = pl == null ? null : CoraCompanions.findDrone(lvl, pl);
+            if (d == null || !d.isOnErrand()) {
+                throw new IllegalStateException("Cora is not on that errand any more");
+            }
+            d.clearGoal();                                                     // called back: she returns to circling her owner
+            return "called Cora back from her errand";
+        });
+        return "Flying to " + (label != null ? label : Math.round(target.x) + "," + Math.round(target.y) + "," + Math.round(target.z));
     }
 
     /** FOLLOW_PLAYER: end any errand and come back to circle the player (waking from the hologram if need be). */
