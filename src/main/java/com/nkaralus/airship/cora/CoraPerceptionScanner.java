@@ -34,7 +34,42 @@ public final class CoraPerceptionScanner {
         t.put("cruising", near.isCruising());
         t.put("hull_damaged_blocks", near.getDamagedCount());
         t.put("distance", Math.round(near.distanceTo(player)));
+        t.put("platform_map", platformMap(near));
         return t;
+    }
+
+    /**
+     * What is on the ship's platform, from its own block grid (hull-local offsets from the helm, bow = -Z): the helm, the cannons and the crew
+     * blocks. Cora answers "do you see the helm?" from this, so it must name only what is really there.
+     */
+    public static Map<String, Object> platformMap(AirshipEntity ship) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        java.util.List<int[]> cannons = new java.util.ArrayList<>();
+        java.util.List<int[]> storage = new java.util.ArrayList<>();
+        java.util.List<int[]> workstations = new java.util.ArrayList<>();
+        boolean helm = false;
+        for (AirshipEntity.VoxelEntry v : ship.getVoxels()) {
+            var state = v.state();
+            int[] at = {v.dx(), v.dy(), v.dz()};
+            if (state.is(com.nkaralus.airship.registry.ModBlocks.HELM.get())) {
+                helm = true;
+            } else if (state.is(com.nkaralus.airship.registry.ModBlocks.AIRSHIP_CANNON.get())) {
+                cannons.add(at);
+            } else if (state.is(net.minecraft.world.level.block.Blocks.CHEST) || state.is(net.minecraft.world.level.block.Blocks.BARREL)) {
+                storage.add(at);
+            } else if (state.is(net.minecraft.world.level.block.Blocks.FURNACE) || state.is(net.minecraft.world.level.block.Blocks.CRAFTING_TABLE)) {
+                workstations.add(at);
+            }
+        }
+        m.put("has_helm", helm);
+        m.put("helm_world_pos", new int[]{(int) ship.getX(), (int) ship.getY(), (int) ship.getZ()});
+        m.put("helm_offset", new int[]{0, 0, 0});
+        m.put("block_count", ship.getBlockCount());
+        m.put("cannons", cannons.size() > 12 ? cannons.subList(0, 12) : cannons);
+        m.put("platform_chests", storage.size() > 12 ? storage.subList(0, 12) : storage);
+        m.put("platform_workstations", workstations.size() > 12 ? workstations.subList(0, 12) : workstations);
+        m.put("damaged_hull_count", ship.getDamagedCount());
+        return m;
     }
 
     /** What the player is looking at: the block (id and position) or the entity, or null. */
@@ -90,12 +125,7 @@ public final class CoraPerceptionScanner {
                 shipInfo.put("cruising", ship.isCruising());
                 view.put("airship", shipInfo);
 
-                Map<String, Object> platformMap = new LinkedHashMap<>();
-                platformMap.put("helm_offset", new int[]{0, 0, 0});
-                platformMap.put("platform_chests", java.util.List.of());
-                platformMap.put("platform_workstations", java.util.List.of());
-                platformMap.put("damaged_hull_count", 0);
-                view.put("platform_map", platformMap);
+                view.put("platform_map", platformMap(ship));
             }
         }
         if (player != null) {

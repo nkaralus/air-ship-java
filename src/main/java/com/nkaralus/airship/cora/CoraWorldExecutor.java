@@ -1135,7 +1135,8 @@ public final class CoraWorldExecutor {
         JsonObject out = new JsonObject();
         in.entrySet().forEach(e -> out.add(e.getKey().trim(), e.getValue()));
         String[][] aliases = {{"heading_deg", "heading"}, {"heading_degrees", "heading"}, {"turn_deg", "turn_degrees"}, {"turn", "turn_degrees"},
-                {"cruising", "cruise"}, {"altitude_y", "altitude"}, {"altitude_hold", "level_hold"}, {"dock_90", "dock"}, {"dock90", "dock"}};
+                {"cruising", "cruise"}, {"altitude_y", "altitude"}, {"altitude_hold", "level_hold"}, {"dock_90", "dock"}, {"dock90", "dock"},
+                {"travel", "travel_blocks"}, {"distance", "travel_blocks"}, {"blocks", "travel_blocks"}, {"distance_blocks", "travel_blocks"}};
         for (String[] a : aliases) {
             if (out.has(a[0]) && !out.has(a[1]) && !out.get(a[0]).isJsonNull()) {
                 out.add(a[1], out.get(a[0]));
@@ -1179,10 +1180,18 @@ public final class CoraWorldExecutor {
         if (ship == null) {
             return "Blocked: no airship within " + (int) SHIP_REACH + " blocks";
         }
-        if (pilot == null || !ship.isPilot(pilot)) {
-            return "Blocked: take the helm first";
+        String seated = "";
+        if (pilot != null && !ship.isPilot(pilot)) {
+            if (ship.getPilot() != null) {
+                return "Blocked: someone else has the helm";
+            }
+            ship.boardAsPilot(pilot);                              // nobody is at the wheel: Cora seats her player there first
+            seated = "You take the helm. ";
+        } else if (pilot == null) {
+            return "Blocked: there is nobody to take the helm";
         }
-        return applyHelm(level, ship, pilot, args);
+        String r = applyHelm(level, ship, pilot, args);
+        return r.startsWith("Blocked") || r.startsWith("Unknown") ? r : seated + r;
     }
 
     /** The helm orders themselves. {@code pilot} may be null (Cora crewing an unmanned ship): only the dock order needs someone at the helm. */
@@ -1214,6 +1223,14 @@ public final class CoraWorldExecutor {
             }
             ship.orderHeading(yaw);
             done.add("turning to heading " + Math.round(Math.floorMod(Math.round(yaw), 360)));
+        }
+        if (args.has("travel_blocks")) {
+            int blocks = intArg(args, "travel_blocks", 0);
+            if (blocks < 1 || blocks > 2000) {
+                return "Blocked: travel_blocks must be between 1 and 2000";
+            }
+            ship.orderTravel(blocks);
+            done.add("travelling " + blocks + " blocks");
         }
         if (args.has("turn_degrees")) {
             int degrees = intArg(args, "turn_degrees", 0);
@@ -1266,7 +1283,7 @@ public final class CoraWorldExecutor {
             }
             String done = applyHelm(serverLevel, ship, pilot, json);
             List<String> facts = new ArrayList<>();
-            for (String k : new String[]{"heading", "altitude", "turn_degrees", "cruise", "level_hold"}) {
+            for (String k : new String[]{"heading", "altitude", "turn_degrees", "travel_blocks", "cruise", "level_hold"}) {
                 if (json.has(k)) {
                     String v = json.get(k).getAsString();
                     try {

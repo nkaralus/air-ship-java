@@ -129,6 +129,12 @@ public class AirshipEntity extends Entity {
     private double altitudeTarget = Double.NaN;
     private int altitudeUntilTick;
     private float headingTarget = Float.NaN;
+    /** A distance order (HELM_SET travel_blocks): cruise until the ship has covered this many blocks horizontally, then stop. NaN start = none. */
+    private double travelBlocks;
+    private double travelStartX = Double.NaN;
+    private double travelStartZ;
+    private int travelUntilTick;
+    private static final int TRAVEL_ORDER_TICKS = 6000;
     /** The longest an altitude order may take (a ship pinned against the ground never arrives): one minute. */
     private static final int ALTITUDE_ORDER_TICKS = 1200;
 
@@ -524,7 +530,21 @@ public class AirshipEntity extends Entity {
         return !Double.isNaN(altitudeTarget) || !Float.isNaN(headingTarget);
     }
 
+    /** Cruises forward until {@code blocks} blocks have been covered (then cruise switches off), or five minutes pass. */
+    public void orderTravel(double blocks) {
+        travelBlocks = Math.max(1.0, blocks);
+        travelStartX = getX();
+        travelStartZ = getZ();
+        travelUntilTick = tickCount + TRAVEL_ORDER_TICKS;
+        entityData.set(DATA_CRUISE, true);
+    }
+
+    public boolean isTravelling() {
+        return !Double.isNaN(travelStartX);
+    }
+
     public void clearAutopilot() {
+        travelStartX = Double.NaN;
         altitudeTarget = Double.NaN;
         headingTarget = Float.NaN;
         autoUntilTick = -1;
@@ -744,6 +764,10 @@ public class AirshipEntity extends Entity {
                 float turn = -rawTurn * tier.turnDegreesPerTick();   // left input (xxa > 0) turns left = yaw decreases
                 setYRot(getYRot() + turn);
 
+                if (!Double.isNaN(travelStartX) && (Math.hypot(getX() - travelStartX, getZ() - travelStartZ) >= travelBlocks || tickCount > travelUntilTick)) {
+                    travelStartX = Double.NaN;                         // arrived: stop pushing; drag brings her to rest
+                    entityData.set(DATA_CRUISE, false);
+                }
                 double drive = (tickCount - lastForwardTick <= ORDER_FRESH_TICKS) ? forwardInput : (auto ? autoForward : pilot.zza);
                 if (drive < 0 && isCruising()) {
                     entityData.set(DATA_CRUISE, false);                // S brakes and cancels the standing cruise order

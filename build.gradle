@@ -31,6 +31,7 @@ neoForge {
         // Headless GameTest server (no window, no GUI): ./gradlew runGameTestServer
         gameTestServer {
             type = 'gameTestServer'
+            gameDirectory = file('run-gametest')                  // its own logs/worlds: a test run never overwrites the live game's latest.log
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
             systemProperty 'cora.services.autostart', 'false'     // headless tests never launch Cora's brain / voice
             systemProperty 'forge.cora.journal', 'off'            // and never write a session journal

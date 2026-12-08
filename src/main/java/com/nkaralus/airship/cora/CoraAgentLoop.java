@@ -185,6 +185,7 @@ public final class CoraAgentLoop {
             + "SWITCH_FORM {\"form\":\"HOLOGRAM|DRONE\"}; "
             + "HELM_SET (player at the helm; give ONLY the keys the request needs, never all of them) with keys: altitude (a number: fly to that height), "
             + "heading (north, east, south, west or degrees), turn_degrees (a number, positive = right), cruise (true or false, only if asked), "
+            + "travel_blocks (a number: fly that far then stop, e.g. move 30 blocks north = travel_blocks 30 + heading north; the helm is taken for the player if nobody is at it), "
             + "level_hold (true or false, only if asked), dock (true, only if asked to dock), order (turn left, turn right, forward, reverse or stop); "
             + "FIRE_BROADSIDE {\"side\":\"port|starboard|all\"}; REPAIR_SHIP_HULL {} restores every damaged hull block; "
             + "SCAN_BUILDING {\"name\":\"hut\",\"radius\":12} (or pos1 and pos2 as [x,y,z]) saves the building around the player as a script; RUN_SCRIPT {\"name\":\"hut\"} rebuilds it where the player looks; "
@@ -201,6 +202,7 @@ public final class CoraAgentLoop {
             + "(put / stash / store = OPEN_AND_TRANSFER deposit; get / grab / pull out = take; make / craft = CRAFT_ITEM; cook / smelt = SMELT_ITEM; turn / fly / head / climb = HELM_SET; "
             + "shoot / fire = FIRE_BROADSIDE; fix / mend = REPAIR_SHIP_HULL; flip / press / open / switch = USE_BLOCK_OR_ITEM; undo / wrong / no = UNDO_LAST_STEP). "
             + "\"that chest\", \"the box I used\" and \"it\" mean last_opened_container in WORLD_VIEW; \"that\" and \"there\" mean crosshair_target. Quantities such as \"a few\" or \"all\" are fine. "
+            + "Describe only what WORLD_VIEW shows (airship_telemetry.platform_map lists the helm, cannons and chests on the ship): if it is not there, say you cannot see it, never guess. "
             + "Only talk (tool NONE) when nothing needs doing; never claim you did something you did not use a tool for. ";
 
     static final String SYSTEM_PROMPT = "You are Cora, the companion AI of an airship mod. Answer with ONE JSON object and nothing else: "
@@ -588,6 +590,20 @@ public final class CoraAgentLoop {
             boolean namesHeading = m.contains("heading") || m.contains("bearing") || m.contains("course") || java.util.Arrays.stream(m.split("[^a-z]+")).anyMatch(COMPASS_WORDS::contains);
             if (!namesHeading) {
                 frame.args.remove("heading");
+            }
+            // "move 30 blocks north": the number of blocks and the compass word the player said beat whatever the model wrote (it likes to echo the current heading)
+            Matcher dist = Pattern.compile("\\b(?:move|fly|go|travel|sail|head|cruise|push)\\b[^0-9]{0,24}?(\\d{1,4})\\s*(?:blocks?|meters?|metres?)").matcher(m);
+            if (dist.find()) {
+                frame.args.addProperty("travel_blocks", Integer.parseInt(dist.group(1)));
+                frame.args.remove("cruise");
+                for (String w : m.split("[^a-z]+")) {
+                    if (COMPASS_WORDS.contains(w)) {
+                        frame.args.addProperty("heading", w);
+                        break;
+                    }
+                }
+            } else if (frame.args.has("travel_blocks") && !m.matches(".*\\d.*")) {
+                frame.args.remove("travel_blocks");                // no number was said: never guess a distance
             }
             if (frame.args.has("turn_degrees")) {                  // the words beat the sign: "to port" is negative whatever number the model wrote
                 try {

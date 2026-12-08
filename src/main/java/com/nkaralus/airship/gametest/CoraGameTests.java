@@ -1189,6 +1189,46 @@ public final class CoraGameTests {
                 .thenSucceed();
     }
 
+    /** With nobody at the wheel Cora seats her player first, "move N blocks north" flies about N blocks and stops, and the platform map names the helm. */
+    @GameTest(template = "empty", timeoutTicks = 600, batch = "cora_batch_helm_travel")
+    public static void coraTakesTheHelmAndTravelsADistanceAndMapsThePlatform(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        BlockPos helm = helper.absolutePos(new BlockPos(24, 8, 40));
+        helper.assertTrue(com.nkaralus.airship.item.ShipKitItem.deploy(level, com.nkaralus.airship.item.ShipKitItem.ShipClass.FIGHTER, helm, net.minecraft.core.Direction.NORTH), "no room for the ship");
+        var ship = com.nkaralus.airship.ship.ShipLauncher.launch(level, helm, sp);
+        helper.assertTrue(ship != null && ship.isPilot(sp), "the player is not the pilot");
+        var map = com.nkaralus.airship.cora.CoraPerceptionScanner.platformMap(ship);
+        helper.assertTrue(Boolean.TRUE.equals(map.get("has_helm")) && ((Integer) map.get("block_count")) > 0, "the platform map does not see the helm: " + map);
+        ship.dismountPilot(sp);
+        helper.assertTrue(ship.getPilot() == null, "the pilot did not leave");
+        var frame = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        frame.tool = "HELM_SET";
+        frame.args = com.google.gson.JsonParser.parseString("{\"heading\":\"east\",\"cruise\":true,\"altitude\":147}").getAsJsonObject();
+        com.nkaralus.airship.cora.CoraAgentLoop.sanitize(frame, "move 6 blocks north");
+        helper.assertTrue(frame.args.get("travel_blocks").getAsInt() == 6 && frame.args.get("heading").getAsString().equals("north") && !frame.args.has("cruise"),
+                "the words did not win: " + frame.args);
+        var noNumber = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        noNumber.tool = "HELM_SET";
+        noNumber.args = com.google.gson.JsonParser.parseString("{\"travel_blocks\":30}").getAsJsonObject();
+        com.nkaralus.airship.cora.CoraAgentLoop.sanitize(noNumber, "go forward a bit");
+        helper.assertTrue(!noNumber.args.has("travel_blocks"), "a distance nobody said was kept");
+        var x0 = ship.getX();
+        var z0 = ship.getZ();
+        String r = com.nkaralus.airship.cora.CoraWorldExecutor.helmSet(level, ship, sp, com.google.gson.JsonParser.parseString("{\"heading\":\"north\",\"travel_blocks\":6}").getAsJsonObject());
+        helper.assertTrue(r.startsWith("You take the helm. ") && r.contains("travelling 6 blocks") && ship.isPilot(sp), "HELM_SET said: " + r);
+        helper.assertTrue(com.nkaralus.airship.cora.CoraWorldExecutor.helmSet(level, ship, sp, com.google.gson.JsonParser.parseString("{\"travel_blocks\":99999}").getAsJsonObject()).startsWith("Blocked: travel_blocks"), "an impossible distance must be refused");
+        helper.startSequence()
+                .thenWaitUntil(() -> helper.assertTrue(!ship.isTravelling() && !ship.isCruising(), "the ship has not finished its trip"))
+                .thenExecute(() -> {
+                    double moved = Math.hypot(ship.getX() - x0, ship.getZ() - z0);
+                    helper.assertTrue(moved >= 6.0 && moved < 40.0, "the ship went " + moved + " blocks, not about 6");
+                    resetAgentHooks();
+                })
+                .thenSucceed();
+    }
+
     // ------------------------------------------------------------------------------------------------ the execution harness and correction memory
 
     /** A chest at {@code pos} that the player really opens: the click, then the menu (what PlayerInteractionMemory listens to). */
