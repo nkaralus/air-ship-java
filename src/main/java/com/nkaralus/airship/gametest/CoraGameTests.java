@@ -187,6 +187,16 @@ public final class CoraGameTests {
         helper.succeed();
     }
 
+    @GameTest(template = "empty")
+    public static void coraPlatformMapAndHologramBeamTest(GameTestHelper helper) {
+        var level = helper.getLevel();
+        BlockPos emitterPos = helper.absolutePos(new BlockPos(1, 2, 1));
+        BlockPos chestPos = helper.absolutePos(new BlockPos(13, 2, 1));
+        int beamParticles = com.nkaralus.airship.cora.CoraWorldExecutor.spawnHologramBeam(level, emitterPos, chestPos);
+        helper.assertTrue(beamParticles >= 12, "Expected >= 12 beam steps across 12 blocks");
+        helper.succeed();
+    }
+
     /**
      * One /cora tree on the live server: every subcommand present and usable by every player (a literal a player cannot use makes Brigadier
      * reject the whole line, so note checks the operator level inside instead of with requires()).

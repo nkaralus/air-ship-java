@@ -1396,4 +1396,22 @@ public final class CoraWorldExecutor {
         }
         return "Blocked: unknown action " + action + " (interact, mount, dismount, info)";
     }
+
+    /** Spawn a cyan/gold particle beam from Cora's hologram emitter to the target BlockPos. */
+    public static int spawnHologramBeam(ServerLevel level, BlockPos from, BlockPos to) {
+        if (level == null || from == null || to == null) return 0;
+        Vec3 start = Vec3.atCenterOf(from);
+        Vec3 end = Vec3.atCenterOf(to);
+        Vec3 delta = end.subtract(start);
+        int steps = Math.max(4, Math.min(24, (int) (delta.length() * 2.0)));
+        for (int i = 0; i <= steps; i++) {
+            double t = (double) i / steps;
+            Vec3 p = start.add(delta.scale(t));
+            level.sendParticles(net.minecraft.core.particles.ParticleTypes.END_ROD, p.x, p.y, p.z, 1, 0.0, 0.0, 0.0, 0.0);
+            if (i % 2 == 0) {
+                level.sendParticles(net.minecraft.core.particles.ParticleTypes.ELECTRIC_SPARK, p.x, p.y, p.z, 1, 0.02, 0.02, 0.02, 0.0);
+            }
+        }
+        return steps + 1;
+    }
 }

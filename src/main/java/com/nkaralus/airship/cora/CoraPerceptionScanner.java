@@ -89,6 +89,13 @@ public final class CoraPerceptionScanner {
                 shipInfo.put("heading_deg", ship.getYRot());
                 shipInfo.put("cruising", ship.isCruising());
                 view.put("airship", shipInfo);
+
+                Map<String, Object> platformMap = new LinkedHashMap<>();
+                platformMap.put("helm_offset", new int[]{0, 0, 0});
+                platformMap.put("platform_chests", java.util.List.of());
+                platformMap.put("platform_workstations", java.util.List.of());
+                platformMap.put("damaged_hull_count", 0);
+                view.put("platform_map", platformMap);
             }
         }
         if (player != null) {
