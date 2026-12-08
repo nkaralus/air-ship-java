@@ -156,7 +156,7 @@ public final class CoraWorldExecutor {
         return e == null || e.isJsonNull() ? "" : e.isJsonPrimitive() ? e.getAsString() : e.toString();
     }
 
-    private static int intArg(JsonObject args, String key, int fallback) {
+    static int intArg(JsonObject args, String key, int fallback) {
         String t = text(args, key).trim();
         try {
             return t.isEmpty() ? fallback : (int) Math.round(Double.parseDouble(t));
@@ -412,6 +412,11 @@ public final class CoraWorldExecutor {
         if (shape.isEmpty()) {
             shape = args.has("positions") ? "blocks" : "line";
         }
+        shape = switch (shape) {
+            case "platform", "deck", "pad" -> "floor";
+            case "staircase", "steps", "ramp" -> "stairs";
+            default -> shape;
+        };
         int cap = MAX_BLOCKS_PER_PLAN + 1;                                          // one more than allowed, to know the request was too big
         List<BlockPos> cells = new ArrayList<>();
         switch (shape) {
@@ -437,6 +442,13 @@ public final class CoraWorldExecutor {
                 for (int i = 0; i < length && cells.size() < cap; i++) {
                     for (int k = 0; k < width && cells.size() < cap; k++) {
                         cells.add(anchor.relative(flat, i).relative(right, k));
+                    }
+                }
+            }
+            case "stairs" -> {                                                       // a flight of full-block steps climbing one block per block of run
+                for (int i = 0; i < length && cells.size() < cap; i++) {
+                    for (int k = 0; k < width && cells.size() < cap; k++) {
+                        cells.add(anchor.relative(flat, i).relative(right, k).above(i));
                     }
                 }
             }
@@ -472,7 +484,7 @@ public final class CoraWorldExecutor {
                 }
             }
             default -> {
-                return "Blocked: unknown shape " + shape + " (line, tower, wall, floor, box, blocks)";
+                return "Blocked: unknown shape " + shape + " (line, tower, wall, floor, platform, stairs, box, blocks)";
             }
         }
         if (cells.isEmpty()) {
@@ -648,6 +660,10 @@ public final class CoraWorldExecutor {
             return false;
         }
         String w = wanted.trim().toLowerCase(Locale.ROOT);
+        net.minecraft.world.item.Item fuzzy = CoraInventoryTools.resolveItem(w);              // "diamonds" -> minecraft:diamond
+        if (fuzzy != null && !w.isEmpty()) {
+            return stack.is(fuzzy);
+        }
         return w.isEmpty() || itemId(stack).equals(w) || itemId(stack).equals("minecraft:" + w) || BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath().equals(w);
     }
 
@@ -802,6 +818,94 @@ public final class CoraWorldExecutor {
                 return "Blocked: unknown action " + action + " (inspect, take, deposit, equip, unequip)";
             }
         }
+    }
+
+    /**
+     * SORT_CONTAINER: merges the stacks of a container and orders them by item id (the container is x/y/z, "last", the crosshair's, the last opened or the
+     * nearest). Nothing is lost: only the layout changes, and the undo restores the old layout.
+     */
+    public static String sortContainer(ServerLevel level, @Nullable ServerPlayer player, JsonObject args) {
+        if (player == null) {
+            return "Blocked: there is no player";
+        }
+        BlockPos pos = findContainer(level, player, args);
+        if (pos == null) {
+            return wantsLast(args) ? "Blocked: I have not seen you open a container yet (open the chest first)" : "Blocked: no container within " + CONTAINER_REACH + " blocks";
+        }
+        String why = denied(level, player, pos);
+        if (why != null) {
+            return "Blocked: " + why + " (" + at(pos) + ")";
+        }
+        Container container = containerAt(level, pos);
+        if (container == null) {
+            return "Blocked: nothing holds items at " + at(pos);
+        }
+        List<ItemStack> before = new ArrayList<>();
+        List<ItemStack> merged = new ArrayList<>();
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack s = container.getItem(i);
+            before.add(s.copy());
+            if (s.isEmpty()) {
+                continue;
+            }
+            ItemStack rest = s.copy();
+            for (ItemStack m : merged) {
+                if (rest.isEmpty()) {
+                    break;
+                }
+                if (ItemStack.isSameItemSameComponents(m, rest) && m.getCount() < m.getMaxStackSize()) {
+                    int move = Math.min(rest.getCount(), m.getMaxStackSize() - m.getCount());
+                    m.grow(move);
+                    rest.shrink(move);
+                }
+            }
+            if (!rest.isEmpty()) {
+                merged.add(rest);
+            }
+        }
+        merged.sort(Comparator.comparing((ItemStack s) -> itemId(s)).thenComparing(s -> -s.getCount()));
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            container.setItem(i, i < merged.size() ? merged.get(i) : ItemStack.EMPTY);
+        }
+        container.setChanged();
+        BlockPos fixed = pos.immutable();
+        long usedBefore = before.stream().filter(s -> !s.isEmpty()).count();
+        recordUndo((lvl, pl) -> {
+            Container c = containerAt(lvl, fixed);
+            if (c == null || c.getContainerSize() != before.size()) {
+                throw new IllegalStateException("the container at " + at(fixed) + " is gone");
+            }
+            for (int i = 0; i < before.size(); i++) {
+                c.setItem(i, before.get(i).copy());
+            }
+            c.setChanged();
+            return "put the " + label(lvl, fixed) + " back in its old order";
+        });
+        return "Sorted " + label(level, pos) + ": " + usedBefore + " stacks became " + merged.size();
+    }
+
+    /** DOCK_HOLOGRAM: wakes Cora as a drone if she is not (summon), then snaps her into the nearest Forge Holo Emitter (it lights up) as a hologram. */
+    public static String dockHologram(ServerLevel level, @Nullable ServerPlayer player) {
+        if (player == null) {
+            return "Blocked: there is no player";
+        }
+        if (CoraCompanions.findHologram(level, player) != null) {
+            return "Already docked in the emitter";
+        }
+        if (CoraCompanions.findDrone(level, player) == null) {
+            CoraCompanions.summon(player);
+        }
+        CoraCompanions.Result result = CoraCompanions.dock(player);
+        if (!result.ok()) {
+            return "Blocked: " + result.message();
+        }
+        recordUndo((lvl, pl) -> {
+            if (pl == null || CoraCompanions.findHologram(lvl, pl) == null) {
+                throw new IllegalStateException("I am no longer docked");
+            }
+            return CoraCompanions.follow(pl).message().toLowerCase(Locale.ROOT);
+        });
+        return result.message();
     }
 
     /** Undo of a transfer: the same stacks go back. {@code wasDeposit}: they went player -> container, so they come back container -> player. */
@@ -992,6 +1096,45 @@ public final class CoraWorldExecutor {
                 .min(Comparator.comparingDouble(s -> s.distanceToSqr(player))).orElse(null);
     }
 
+    /**
+     * The names models really use for the helm keys (heading_deg, turn_deg, cruising, cruise_throttle, altitude_y, altitude_hold, dock_90) map onto the
+     * canonical ones, and an {@code order} that is itself a JSON object ({"order":"{\"heading_deg\":90}"}) is unpacked. Canonical keys always win.
+     */
+    public static JsonObject normalizeHelmArgs(JsonObject in) {
+        JsonObject out = new JsonObject();
+        in.entrySet().forEach(e -> out.add(e.getKey().trim(), e.getValue()));
+        String[][] aliases = {{"heading_deg", "heading"}, {"heading_degrees", "heading"}, {"turn_deg", "turn_degrees"}, {"turn", "turn_degrees"},
+                {"cruising", "cruise"}, {"altitude_y", "altitude"}, {"altitude_hold", "level_hold"}, {"dock_90", "dock"}, {"dock90", "dock"}};
+        for (String[] a : aliases) {
+            if (out.has(a[0]) && !out.has(a[1]) && !out.get(a[0]).isJsonNull()) {
+                out.add(a[1], out.get(a[0]));
+            }
+        }
+        if (out.has("cruise_throttle") && !out.has("cruise")) {
+            try {
+                out.addProperty("cruise", out.get("cruise_throttle").getAsDouble() > 0.0);
+            } catch (RuntimeException ignored) {
+                // not a number: left out, the helm reports what it did do
+            }
+        }
+        String order = text(out, "order").trim();
+        if (order.startsWith("{")) {
+            try {
+                JsonObject inner = com.google.gson.JsonParser.parseString(order).getAsJsonObject();
+                out.remove("order");
+                JsonObject merged = normalizeHelmArgs(inner);
+                merged.entrySet().forEach(e -> {
+                    if (!out.has(e.getKey())) {
+                        out.add(e.getKey(), e.getValue());
+                    }
+                });
+            } catch (RuntimeException ignored) {
+                // stays as text and is reported as an unknown order
+            }
+        }
+        return out;
+    }
+
     private static final Map<String, Float> COMPASS = Map.of(
             "north", 0.0f, "northeast", 45.0f, "east", 90.0f, "southeast", 135.0f,
             "south", 180.0f, "southwest", 225.0f, "west", 270.0f, "northwest", 315.0f);
@@ -1003,11 +1146,17 @@ public final class CoraWorldExecutor {
      */
     public static String helmSet(ServerLevel level, @Nullable AirshipEntity ship, @Nullable ServerPlayer pilot, JsonObject args) {
         if (ship == null) {
-            return "Blocked: no airship nearby";
+            return "Blocked: no airship within " + (int) SHIP_REACH + " blocks";
         }
         if (pilot == null || !ship.isPilot(pilot)) {
             return "Blocked: take the helm first";
         }
+        return applyHelm(level, ship, pilot, args);
+    }
+
+    /** The helm orders themselves. {@code pilot} may be null (Cora crewing an unmanned ship): only the dock order needs someone at the helm. */
+    private static String applyHelm(ServerLevel level, AirshipEntity ship, @Nullable ServerPlayer pilot, JsonObject args) {
+        args = normalizeHelmArgs(args);
         List<String> done = new ArrayList<>();
         if (args.has("altitude")) {
             double y = Double.NaN;
@@ -1051,12 +1200,16 @@ public final class CoraWorldExecutor {
             done.add("level hold " + (hold ? "ON" : "OFF"));
         }
         if (Boolean.TRUE.equals(boolArg(args, "dock"))) {
-            ship.handleCommand(pilot, ShipCommand.DOCK);
-            done.add("docked at 90 degrees");
+            if (pilot == null) {
+                done.add("could not dock (docking needs someone at the helm)");
+            } else {
+                ship.handleCommand(pilot, ShipCommand.DOCK);
+                done.add("docked at 90 degrees");
+            }
         }
         String order = text(args, "order");
         if (!order.isEmpty()) {
-            String r = helmCommand(ship, pilot, order);
+            String r = pilot == null ? "Unknown helm order: " + order : helmCommand(ship, pilot, order);
             if (r.startsWith("Unknown helm order") && done.isEmpty()) {
                 return r;
             }
@@ -1073,6 +1226,28 @@ public final class CoraWorldExecutor {
 
     public static String helmCommand(AirshipEntity ship, ServerPlayer pilot, String order) {
         if (ship == null) return "Blocked: no airship nearby";
+        if (order != null && order.trim().startsWith("{") && ship.level() instanceof ServerLevel serverLevel) {      // a structured order the model wrote as text
+            JsonObject json;
+            try {
+                json = normalizeHelmArgs(com.google.gson.JsonParser.parseString(order.trim()).getAsJsonObject());
+            } catch (RuntimeException e) {
+                return "Unknown helm order: " + order;
+            }
+            String done = applyHelm(serverLevel, ship, pilot, json);
+            List<String> facts = new ArrayList<>();
+            for (String k : new String[]{"heading", "altitude", "turn_degrees", "cruise", "level_hold"}) {
+                if (json.has(k)) {
+                    String v = json.get(k).getAsString();
+                    try {
+                        v = Double.toString(Double.parseDouble(v));
+                    } catch (NumberFormatException ignored) {
+                        // a compass word or a boolean stays as written
+                    }
+                    facts.add(k + "=" + v);
+                }
+            }
+            return done + (facts.isEmpty() ? "" : " [" + String.join(", ", facts) + "]");
+        }
         if (pilot == null || !ship.isPilot(pilot)) return "Blocked: take the helm first";
         String o = order == null ? "" : order.trim().toLowerCase(Locale.ROOT);
         if (o.contains("cruise")) {

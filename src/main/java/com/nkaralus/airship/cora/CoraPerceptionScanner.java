@@ -19,6 +19,27 @@ public final class CoraPerceptionScanner {
 
     private CoraPerceptionScanner() {}
 
+    /** What the player is looking at: the block (id and position) or the entity, or null. */
+    private static Map<String, Object> crosshairTarget(ServerPlayer player, HitResult hit) {
+        Map<String, Object> t = new LinkedHashMap<>();
+        if (hit instanceof BlockHitResult bhr && hit.getType() == HitResult.Type.BLOCK) {
+            BlockPos bp = bhr.getBlockPos();
+            t.put("kind", "block");
+            t.put("block", net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(player.level().getBlockState(bp).getBlock()).toString());
+            t.put("pos", new int[]{bp.getX(), bp.getY(), bp.getZ()});
+            return t;
+        }
+        net.minecraft.world.phys.EntityHitResult eh = net.minecraft.world.entity.projectile.ProjectileUtil.getEntityHitResult(player, player.getEyePosition(),
+                player.getEyePosition().add(player.getLookAngle().scale(8.0)), player.getBoundingBox().expandTowards(player.getLookAngle().scale(8.0)).inflate(1.0),
+                e -> !e.isSpectator() && e.isPickable(), 64.0);
+        if (eh != null) {
+            t.put("kind", "entity");
+            t.put("entity", net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(eh.getEntity().getType()).toString());
+            return t;
+        }
+        return null;
+    }
+
     public static String scanWorldView(ServerPlayer player, CoraContextWindow ctx) {
         return scanWorldView(player, ctx, java.util.List.of());
     }
@@ -38,6 +59,20 @@ public final class CoraPerceptionScanner {
                 view.put("crosshair_block", null);
             }
 
+            view.put("crosshair_target", crosshairTarget(player, hit));
+            AirshipEntity near = CoraWorldExecutor.nearestShip(player.serverLevel(), player);
+            if (near != null) {
+                Map<String, Object> t = new LinkedHashMap<>();
+                t.put("piloting", near.isPilot(player));
+                t.put("tier", near.getTier().name());
+                t.put("pos", new int[]{(int) near.getX(), (int) near.getY(), (int) near.getZ()});
+                t.put("altitude_y", near.getY());
+                t.put("heading_deg", near.getYRot());
+                t.put("cruising", near.isCruising());
+                t.put("hull_damaged_blocks", near.getDamagedCount());
+                t.put("distance", Math.round(near.distanceTo(player)));
+                view.put("airship_telemetry", t);
+            }
             if (player.getVehicle() instanceof AirshipEntity ship) {
                 Map<String, Object> shipInfo = new LinkedHashMap<>();
                 shipInfo.put("tier", ship.getTier().name());

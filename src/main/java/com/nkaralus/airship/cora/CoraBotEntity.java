@@ -121,7 +121,7 @@ public class CoraBotEntity extends Mob {
 
     /** Whether she has reached the place she was sent to (the errand's hover has begun). */
     public boolean hasArrived() {
-        return goal != null && position().distanceToSqr(goal) < 0.36;
+        return goal != null && position().distanceToSqr(goal) < 2.25;      // within a block and a half: she hovers, she does not land on the dot
     }
 
     /** Drops an errand: she goes back to circling her owner (FOLLOW_PLAYER). */

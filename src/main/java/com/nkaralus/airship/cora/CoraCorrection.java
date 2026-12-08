@@ -116,6 +116,7 @@ public final class CoraCorrection {
                 src.sendSuccess(() -> Component.literal(saved ? "[Cora Lesson] Saved to Mule RAG (cora-lessons)." : "[Cora Lesson] Mule RAG is offline at 127.0.0.1:8765: kept in my context window only."), false);
             }));
         }
+        CoraSessions.correction(text, wrongAction.isEmpty() ? "(nothing had been done yet)" : wrongAction);
         CoraMuleBridge.saveContext(ctx);
         for (String line : lines) {
             src.sendSuccess(() -> Component.literal(line), false);

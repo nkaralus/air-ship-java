@@ -145,7 +145,7 @@ public final class CoraStepHarness {
 
     /** Waits for Cora's drone to reach the place it was sent to, with time for the flight plus a little. */
     public static CompletableFuture<String> awaitArrival(MinecraftServer server, CoraBotEntity drone, double distance, String okText) {
-        int ticks = (int) Math.ceil(distance / CoraBotEntity.GOAL_SPEED) + ARRIVAL_SLACK_TICKS;
+        int ticks = (int) Math.ceil(distance / CoraBotEntity.GOAL_SPEED) * 2 + ARRIVAL_SLACK_TICKS;      // twice the straight-line time: she slows near the goal
         return awaitCondition(server, drone::hasArrived, ticks, okText, "Blocked: I did not get there in time");
     }
 

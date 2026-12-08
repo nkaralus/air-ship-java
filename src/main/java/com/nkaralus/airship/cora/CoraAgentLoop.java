@@ -58,7 +58,8 @@ public final class CoraAgentLoop {
             "PLACE_BLOCK", "BREAK_BLOCK", "FILL_OR_BUILD", "USE_BLOCK_OR_ITEM", "OPEN_AND_TRANSFER",
             "MOVE_TO", "FOLLOW_PLAYER", "SWITCH_FORM",
             "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
-            "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION", "DONE", "NONE");
+            "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION",
+            "CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM", "DONE", "NONE");
     /** Tools that work on the plan itself (undo, learn): they are not steps of it. */
     static final Set<String> META_TOOLS = Set.of("UNDO_LAST_STEP", "LEARN_CORRECTION");
     /** Every tool name that is accepted: the canonical ones plus the older names (kept so saved frames and older prompts keep working). */
@@ -66,7 +67,8 @@ public final class CoraAgentLoop {
             "PLACE_BLOCK", "BREAK_BLOCK", "FILL_OR_BUILD", "USE_BLOCK_OR_ITEM", "OPEN_AND_TRANSFER",
             "MOVE_TO", "FOLLOW_PLAYER", "SWITCH_FORM",
             "HELM_SET", "FIRE_BROADSIDE", "REPAIR_SHIP_HULL",
-            "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION", "DONE", "NONE",
+            "INTERACT_ENTITY", "RAG_AND_TASKS", "UNDO_LAST_STEP", "LEARN_CORRECTION",
+            "CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM", "DONE", "NONE",
             "HELM_COMMAND", "USE_OR_OPEN_TARGET", "TASK_MANAGE", "SAVE_OR_SEARCH_RAG"
     );
     public static final String GEMMA_HOST = "127.0.0.1:8081";
@@ -183,6 +185,9 @@ public final class CoraAgentLoop {
             + "heading (north, east, south, west or degrees), turn_degrees (a number, positive = right), cruise (true or false, only if asked), "
             + "level_hold (true or false, only if asked), dock (true, only if asked to dock), order (turn left, turn right, forward, reverse or stop); "
             + "FIRE_BROADSIDE {\"side\":\"port|starboard|all\"}; REPAIR_SHIP_HULL {} restores every damaged hull block; "
+            + "CRAFT_ITEM {\"item\":\"diamond_sword\",\"count\":1} crafts from the player's inventory; SMELT_ITEM {\"item\":\"raw_iron\",\"count\":8} loads the nearest furnace with the input and fuel; "
+            + "EQUIP_ITEM {\"item\":\"iron_helmet\",\"to\":\"player|cora\"}; SORT_CONTAINER {\"container\":\"last\"}; COLLECT_DROPS {\"radius\":8} picks up dropped items; "
+            + "FILL_STRUCTURE is FILL_OR_BUILD with shape wall|floor|platform|stairs|tower|box; DOCK_HOLOGRAM {} snaps you into the nearest holo emitter; "
             + "INTERACT_ENTITY {\"action\":\"interact|mount|dismount|info\",\"type\":\"villager\"}; "
             + "RAG_AND_TASKS {\"op\":\"SEARCH|SAVE|TASK_ADD|TASK_DONE|TASK_LIST\",\"text\":\"...\"}; "
             + "NONE {} for plain conversation; DONE {} when finished. ";
@@ -295,6 +300,9 @@ public final class CoraAgentLoop {
             tool = CoraActionRouter.normalizeOp(asText(o.get("action_op")));
         }
         f.tool = ALLOWED_TOOLS.contains(tool) || CoraActionRouter.ALLOWED_OPS.contains(tool) ? tool : "NONE";
+        if (f.tool.equals("NONE") && !tool.isEmpty() && !tool.equals("NONE")) {
+            CoraSessions.missing(tool, "the model asked for a tool Cora does not have: " + o);
+        }
         JsonElement args = o.get("args");
         if (args != null && args.isJsonObject()) {
             f.args = trimKeys(args.getAsJsonObject());
@@ -435,6 +443,10 @@ public final class CoraAgentLoop {
         ToolFrame memory = memoryFrame(userText);
         if (memory != null) {
             return memory;
+        }
+        ToolFrame inventory = inventoryIntent(userText);
+        if (inventory != null) {
+            return inventory;
         }
         if (Set.of("build", "make", "place", "put").contains(firstWord)) {
             String shape = m.contains("tower") ? "tower" : m.contains("wall") ? "wall" : m.contains("floor") ? "floor" : null;
@@ -637,6 +649,40 @@ public final class CoraAgentLoop {
         return "";
     }
 
+    private static final Pattern CRAFT = Pattern.compile("^(?:craft|make|create)\\s+(?:me\\s+)?(?:(\\d+)\\s+)?(?:a\\s+|an\\s+|some\\s+|the\\s+)?([a-z_ ]+?)(?:\\s+(?:for me|please|from .*))?$");
+    private static final Pattern SMELT = Pattern.compile("^(?:smelt|cook|bake)\\s+(?:(\\d+|all)\\s+)?(?:of\\s+)?(?:my\\s+|the\\s+)?([a-z_ ]+?)(?:\\s+(?:in|with|using|for me|please).*)?$");
+
+    /** Crafting, smelting, sorting, collecting and docking in plain words, or null. Used when the model gave no tool (or no JSON at all). */
+    @Nullable
+    static ToolFrame inventoryIntent(String userText) {
+        String m = userText.trim().toLowerCase(Locale.ROOT).replaceAll("[.!?]+$", "").replaceAll("^(hey |ok |okay )?(cora[ ,]+)?(please )?", "").trim();
+        Matcher c = CRAFT.matcher(m);
+        if (c.find() && CoraInventoryTools.resolveItem(c.group(2)) != null) {
+            ToolFrame f = frame("CRAFT_ITEM", "Crafting.", "item", CoraInventoryTools.id(CoraInventoryTools.resolveItem(c.group(2))));
+            f.args.addProperty("count", c.group(1) == null ? 1 : Integer.parseInt(c.group(1)));
+            return f;
+        }
+        Matcher sm = SMELT.matcher(m);
+        if (sm.find() && CoraInventoryTools.resolveItem(sm.group(2)) != null) {
+            ToolFrame f = frame("SMELT_ITEM", "Smelting.", "item", CoraInventoryTools.id(CoraInventoryTools.resolveItem(sm.group(2))));
+            f.args.addProperty("count", sm.group(1) == null || sm.group(1).equals("all") ? 64 : Integer.parseInt(sm.group(1)));
+            return f;
+        }
+        if (m.matches("^(sort|organi[sz]e|tidy)\\b.*(chest|box|barrel|container).*")) {
+            return frame("SORT_CONTAINER", "Sorting.", "container", m.contains("last") || m.contains("used") ? "last" : "");
+        }
+        if (m.matches("^(collect|pick up|gather|grab)\\b.*(drops?|items?|loot).*")) {
+            return frame("COLLECT_DROPS", "Collecting.");
+        }
+        if (m.matches("^(dock|go|move)\\b.*(hologram|emitter)\\b.*") && !m.contains("ship")) {
+            return frame("DOCK_HOLOGRAM", "Docking.");
+        }
+        return null;
+    }
+
+    private static final Pattern PUT_VERB = Pattern.compile("^(?:cora[ ,]+)?(?:please )?(put|store|deposit|stash|place|drop|move)\\b.*\\b(in|into|inside|to|in to)\\b.*");
+    private static final Pattern TAKE_VERB = Pattern.compile("^(?:cora[ ,]+)?(?:please )?(take|get|grab|withdraw|fetch|pull|remove)\\b.*\\b(from|out of|out)\\b.*");
+
     /**
      * A small model sometimes ignores half of the request ("go to 100 70 -20" -> {target: player}, "a tower of glass" -> oak planks). What the player
      * literally typed wins: coordinates they gave fill a MOVE_TO that lacks them, and a block they named replaces the model's block.
@@ -645,6 +691,12 @@ public final class CoraAgentLoop {
         String lower = userText.toLowerCase(Locale.ROOT).trim();
         boolean looseTool = frame.tool.equals("NONE") || frame.tool.equals("USE_BLOCK_OR_ITEM") || frame.tool.equals("USE_OR_OPEN_TARGET");
         if (frame.tool.equals("NONE")) {
+            ToolFrame action = inventoryIntent(userText);             // "craft a diamond sword" is a command, not a reply (a 4B model answers "done" without doing it)
+            if (action != null) {
+                frame.tool = action.tool;
+                frame.args = action.args;
+                return;
+            }
             ToolFrame memory = memoryFrame(userText);                // "remember that ..." is a command, whatever the model made of it
             if (memory != null) {
                 frame.tool = memory.tool;
@@ -671,6 +723,22 @@ public final class CoraAgentLoop {
                 frame.args.addProperty("item", item);
                 frame.args.addProperty("to", lower.contains("cora") || lower.contains("yourself") ? "cora" : "player");
                 return;
+            }
+        }
+        if (frame.tool.equals("OPEN_AND_TRANSFER") && !EQUIP.matcher(lower).find()) {
+            String act = CoraWorldExecutor.text(frame.args, "action").toLowerCase(Locale.ROOT);
+            if (act.isEmpty() || act.equals("take") || act.equals("deposit") || act.equals("inspect")) {   // the verb the player used decides the direction, not the model
+                if (PUT_VERB.matcher(lower).find() && !lower.contains("from the") ) {
+                    frame.args.addProperty("action", "deposit");
+                    frame.args.addProperty("direction", "PLAYER_TO_CONTAINER");
+                } else if (TAKE_VERB.matcher(lower).find()) {
+                    frame.args.addProperty("action", "take");
+                    frame.args.addProperty("direction", "CONTAINER_TO_PLAYER");
+                }
+            }
+            boolean pointed = frame.args.has("x") || frame.args.has("container");
+            if (!pointed && (lower.contains("used last") || lower.contains("last chest") || lower.contains("last box") || lower.contains("that chest") || lower.contains("that box"))) {
+                frame.args.addProperty("container", "last");
             }
         }
         if (frame.tool.equals("PLACE_BLOCK") || frame.tool.equals("FILL_OR_BUILD")) {
@@ -895,11 +963,24 @@ public final class CoraAgentLoop {
             case "FOLLOW_PLAYER" -> CoraWorldExecutor.followPlayer(level, player);
             case "SWITCH_FORM" -> CoraActionRouter.routeAction("SWITCH_FORM", CoraWorldExecutor.text(args, "form"), bot, ctx, player);
             case "HELM_SET", "HELM_COMMAND" -> {
-                yield CoraWorldExecutor.helmSet(level, CoraWorldExecutor.shipOf(player), player, args);
+                yield CoraWorldExecutor.helmSet(level, CoraWorldExecutor.nearestShip(level, player), player, args);
             }
-            case "FIRE_BROADSIDE" -> CoraWorldExecutor.fireBroadside(CoraWorldExecutor.shipOf(player), player, CoraWorldExecutor.text(args, "side"));
+            case "FIRE_BROADSIDE" -> CoraWorldExecutor.fireBroadside(CoraWorldExecutor.nearestShip(level, player), player, CoraWorldExecutor.text(args, "side"));
             case "REPAIR_SHIP_HULL" -> CoraWorldExecutor.repairHull(CoraWorldExecutor.nearestShip(level, player));
             case "INTERACT_ENTITY" -> CoraWorldExecutor.interactEntity(level, player, args);
+            case "CRAFT_ITEM" -> CoraInventoryTools.craft(level, player, args);
+            case "SMELT_ITEM" -> CoraInventoryTools.smelt(level, player, args);
+            case "EQUIP_ITEM" -> {
+                JsonObject eq = args.deepCopy();
+                if (!eq.has("action")) {
+                    eq.addProperty("action", "equip");
+                }
+                yield CoraWorldExecutor.openAndTransfer(level, player, eq);
+            }
+            case "SORT_CONTAINER" -> CoraWorldExecutor.sortContainer(level, player, args);
+            case "FILL_STRUCTURE" -> CoraWorldExecutor.fillOrBuild(level, player, args, budget);
+            case "COLLECT_DROPS" -> CoraInventoryTools.collectDrops(level, player, args);
+            case "DOCK_HOLOGRAM" -> CoraWorldExecutor.dockHologram(level, player);
             case "UNDO_LAST_STEP" -> player == null ? "Blocked: there is no player" : CoraStepHarness.undoLast(player.getUUID(), level, player).text();
             case "LEARN_CORRECTION" -> learn(frame, ctx, player);
             case "DONE" -> "Loop complete: " + frame.reply;
@@ -999,6 +1080,7 @@ public final class CoraAgentLoop {
         int planIndex;
         /** What the player taught Cora about requests like this one (see CoraCorrection). */
         List<String> lessons = List.of();
+        String lastWorldView = "";
         /** The player corrected Cora: nothing this run still has in flight may act. */
         volatile boolean cancelled;
         /** A step did not achieve its goal: the run stopped there. */
@@ -1106,6 +1188,7 @@ public final class CoraAgentLoop {
         try {
             say(run, "[Cora] Thinking it through with Gemma...");
             String worldView = CoraPerceptionScanner.scanWorldView(run.player, CoraMuleBridge.context(), run.lessons);
+            run.lastWorldView = worldView;
             String request = buildPlanRequest(worldView, run.userText, true);          // fold_system: Gemma has no system role
             CoraMuleBridge.gemmaTransport().send(request).handle((resp, err) -> {
                 run.server.execute(() -> onGemma(run, resp, err));
@@ -1175,6 +1258,7 @@ public final class CoraAgentLoop {
         try {
             CoraContextWindow ctx = CoraMuleBridge.context();
             String worldView = CoraPerceptionScanner.scanWorldView(run.player, ctx, run.lessons);
+            run.lastWorldView = worldView;
             JsonArray plan = run.plan != null && run.steps == 0 ? run.plan.toJson() : null;
             String request = buildRequest(worldView, run.userText, run.history, plan);
             CoraMuleBridge.brainTransport().send(request).handle((resp, err) -> {
@@ -1345,6 +1429,7 @@ public final class CoraAgentLoop {
             if (acts) {
                 CoraMuleBridge.context().recordAction(frame.tool, frame.args.toString(), result);
                 say(run, "[Cora Action] " + frame.tool + ": " + result);
+                CoraSessions.action(frame.tool, frame.args.toString(), CoraStepHarness.failed(result) ? "FAILED" : "VERIFIED", result);
                 if (run.plan != null) {
                     run.planIndex++;
                 }
@@ -1397,6 +1482,7 @@ public final class CoraAgentLoop {
         }
         CoraContextWindow ctx = CoraMuleBridge.context();
         ctx.recordTurn(run.userText, reply);
+        CoraSessions.conversation(run.userText, run.lastWorldView.length() > 1500 ? run.lastWorldView.substring(0, 1500) : run.lastWorldView, run.lastReply, run.speak ? reply : "");
         CoraMuleBridge.saveContext(ctx);
         if (run.speak && !reply.isBlank()) {
             String mood = run.player != null ? CoraMuleBridge.companion().getMood().name() : "IDLE_SMILE";
@@ -1417,6 +1503,9 @@ public final class CoraAgentLoop {
         if (override != null) {
             override.accept(reply, mood);
             return;
+        }
+        if ("off".equals(System.getProperty("forge.cora.voice"))) {
+            return;                                   // the GameTest server: a test that forgot its fake speaker must never talk through the player's real :8085
         }
         String body = GSON.toJson(java.util.Map.of("text", reply, "mood", mood));
         HttpRequest req = HttpRequest.newBuilder()

@@ -179,7 +179,7 @@ public final class CoraGameTests {
         String helmRes = com.nkaralus.airship.cora.CoraWorldExecutor.helmCommand(
                 ship, null, "{\"heading_deg\": 270.0, \"cruising\": true, \"altitude_y\": 104.0}");
         helper.assertTrue(helmRes.contains("heading=270.0"), "Expected heading=270.0, got: " + helmRes);
-        helper.assertTrue(ship.getYRot() == 270.0f, "Expected ship yaw 270.0");
+        helper.assertTrue(ship.hasAutopilotTarget(), "the helm order must set the autopilot's heading target (the ship turns smoothly, it does not snap)");
 
         var player = helper.makeMockPlayer(GameType.SURVIVAL);
         player.getInventory().add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 2));
@@ -1331,6 +1331,235 @@ public final class CoraGameTests {
         var instead = parse.apply("no, put them in the barrel instead", false);
         helper.assertTrue("put them in the barrel".equals(instead.redo()) && "put them in the barrel".equals(instead.rule()), "'no, do X instead' should do X: " + instead);
         helper.assertTrue(parse.apply("that was wrong, put them back", false).redo() == null, "'put them back' is an undo, not a new task");
+        helper.succeed();
+    }
+
+    // ------------------------------------------------------------------------------------------------ the audit's missing capabilities
+
+    private interface ToolCall {
+        String run(String name, String argsJson);
+    }
+
+    private static ToolCall toolsFor(net.minecraft.server.level.ServerPlayer sp, com.nkaralus.airship.cora.CoraWorldExecutor.UndoLog log) {
+        var level = (net.minecraft.server.level.ServerLevel) sp.level();
+        var ctx = CoraMuleBridge.context();
+        var budget = new com.nkaralus.airship.cora.CoraWorldExecutor.Budget();
+        return (name, argsJson) -> {
+            var frame = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+            frame.tool = name;
+            frame.args = com.google.gson.JsonParser.parseString(argsJson).getAsJsonObject();
+            return com.nkaralus.airship.cora.CoraWorldExecutor.recording(log, () -> com.nkaralus.airship.cora.CoraAgentLoop.executeTool(
+                    frame, level, sp, com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp), ctx, budget));
+        };
+    }
+
+    private static void undoAll(net.minecraft.server.level.ServerPlayer sp, com.nkaralus.airship.cora.CoraWorldExecutor.UndoLog log) {
+        for (int i = log.undos.size() - 1; i >= 0; i--) {
+            log.undos.get(i).run((net.minecraft.server.level.ServerLevel) sp.level(), sp);
+        }
+        log.undos.clear();
+    }
+
+    /**
+     * CRAFT_ITEM uses the server's recipe manager and the player's inventory (fuzzy name "sticks", exact ingredient accounting, honest about what is
+     * missing, undoable); SMELT_ITEM loads the nearest furnace with the input and fuel; COLLECT_DROPS picks dropped items up.
+     */
+    @GameTest(template = "empty")
+    public static void coraCraftsSmeltsAndCollectsFromTheRealInventory(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        var log = new com.nkaralus.airship.cora.CoraWorldExecutor.UndoLog();
+        var tool = toolsFor(sp, log);
+        var inv = sp.getInventory();
+        var items = net.minecraft.world.item.Items.class;
+        BlockPos furnacePos = sp.blockPosition().offset(2, 0, 0);
+        try {
+            // CRAFT_ITEM
+            helper.assertTrue(tool.run("CRAFT_ITEM", "{\"item\":\"sticks\",\"count\":4}").startsWith("Blocked: you lack the ingredients"), "crafting with nothing must say what is missing");
+            helper.assertTrue(tool.run("CRAFT_ITEM", "{\"item\":\"unobtainium\"}").startsWith("Blocked: I do not know an item"), "an unknown item");
+            helper.assertTrue(tool.run("CRAFT_ITEM", "{\"item\":\"bedrock\"}").startsWith("Blocked: there is no crafting recipe"), "bedrock is not craftable");
+            inv.add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.OAK_PLANKS, 2));
+            String r = tool.run("CRAFT_ITEM", "{\"item\":\"sticks\",\"count\":4}");
+            helper.assertTrue(r.equals("Crafted 4x minecraft:stick (used 2x minecraft:oak_planks)") && inv.countItem(net.minecraft.world.item.Items.STICK) == 4
+                    && inv.countItem(net.minecraft.world.item.Items.OAK_PLANKS) == 0, "CRAFT_ITEM sticks: " + r);
+            undoAll(sp, log);
+            helper.assertTrue(inv.countItem(net.minecraft.world.item.Items.STICK) == 0 && inv.countItem(net.minecraft.world.item.Items.OAK_PLANKS) == 2, "the craft was not undone exactly");
+            inv.clearContent();
+            inv.add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 2));
+            inv.add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STICK, 1));
+            r = tool.run("CRAFT_ITEM", "{\"item\":\"diamond sword\"}");
+            helper.assertTrue(r.startsWith("Crafted 1x minecraft:diamond_sword") && inv.countItem(net.minecraft.world.item.Items.DIAMOND_SWORD) == 1, "diamond sword: " + r);
+            log.undos.clear();
+            inv.clearContent();
+
+            // SMELT_ITEM
+            helper.assertTrue(tool.run("SMELT_ITEM", "{\"item\":\"raw_iron\"}").startsWith("Blocked: no furnace within"), "no furnace");
+            level.setBlock(furnacePos, Blocks.FURNACE.defaultBlockState(), 3);
+            helper.assertTrue(tool.run("SMELT_ITEM", "{\"item\":\"raw_iron\"}").startsWith("Blocked: you have no minecraft:raw_iron"), "no input");
+            inv.add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.RAW_IRON, 4));
+            helper.assertTrue(tool.run("SMELT_ITEM", "{\"item\":\"raw_iron\"}").startsWith("Blocked: you have no fuel"), "no fuel");
+            inv.add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COAL, 2));
+            helper.assertTrue(tool.run("SMELT_ITEM", "{\"item\":\"stick\"}").startsWith("Blocked: you have no minecraft:stick"), "stick not carried");
+            r = tool.run("SMELT_ITEM", "{\"item\":\"raw iron\",\"count\":4}");
+            var furnace = (net.minecraft.world.Container) level.getBlockEntity(furnacePos);
+            helper.assertTrue(r.startsWith("Loaded 4x minecraft:raw_iron and 1x minecraft:coal as fuel into furnace") && furnace.getItem(0).getCount() == 4 && furnace.getItem(1).getCount() == 1
+                    && inv.countItem(net.minecraft.world.item.Items.COAL) == 1, "SMELT_ITEM: " + r);
+            undoAll(sp, log);
+            helper.assertTrue(furnace.isEmpty() && inv.countItem(net.minecraft.world.item.Items.RAW_IRON) == 4 && inv.countItem(net.minecraft.world.item.Items.COAL) == 2, "the smelt load was not undone");
+            inv.clearContent();
+
+            // COLLECT_DROPS
+            helper.assertTrue(tool.run("COLLECT_DROPS", "{}").startsWith("Nothing to collect"), "nothing dropped");
+            var drop = new net.minecraft.world.entity.item.ItemEntity(level, sp.getX() + 2, sp.getY(), sp.getZ(), new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COBBLESTONE, 5));
+            level.addFreshEntity(drop);
+            r = tool.run("COLLECT_DROPS", "{\"radius\":6}");
+            helper.assertTrue(r.equals("Collected 5x minecraft:cobblestone") && inv.countItem(net.minecraft.world.item.Items.COBBLESTONE) == 5 && !drop.isAlive(), "COLLECT_DROPS: " + r);
+            helper.assertTrue(items != null, "unreachable");
+        } finally {
+            level.removeBlock(furnacePos, false);
+            inv.clearContent();
+            resetAgentHooks();
+        }
+        helper.succeed();
+    }
+
+    /** OPEN_AND_TRANSFER understands "diamonds"; SORT_CONTAINER merges and orders without losing an item and can be undone. */
+    @GameTest(template = "empty")
+    public static void coraSortsContainersAndUnderstandsFuzzyItemNames(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        var log = new com.nkaralus.airship.cora.CoraWorldExecutor.UndoLog();
+        var tool = toolsFor(sp, log);
+        BlockPos barrel = sp.blockPosition().offset(0, 0, 3);
+        level.setBlock(barrel, Blocks.BARREL.defaultBlockState(), 3);
+        try {
+            var c = (net.minecraft.world.Container) level.getBlockEntity(barrel);
+            c.setItem(5, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COBBLESTONE, 10));
+            c.setItem(20, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COBBLESTONE, 20));
+            c.setItem(2, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.APPLE, 5));
+            String at = "\"x\":" + barrel.getX() + ",\"y\":" + barrel.getY() + ",\"z\":" + barrel.getZ();
+            String r = tool.run("SORT_CONTAINER", "{" + at + "}");
+            helper.assertTrue(r.startsWith("Sorted barrel") && r.contains("3 stacks became 2"), "SORT_CONTAINER: " + r);
+            helper.assertTrue(c.getItem(0).is(net.minecraft.world.item.Items.APPLE) && c.getItem(0).getCount() == 5 && c.getItem(1).is(net.minecraft.world.item.Items.COBBLESTONE)
+                    && c.getItem(1).getCount() == 30 && c.getItem(2).isEmpty(), "the sorted layout is wrong");
+            undoAll(sp, log);
+            helper.assertTrue(c.getItem(5).getCount() == 10 && c.getItem(20).getCount() == 20 && c.getItem(2).is(net.minecraft.world.item.Items.APPLE) && c.getItem(0).isEmpty(), "the sort was not undone");
+            sp.getInventory().add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 7));
+            r = tool.run("OPEN_AND_TRANSFER", "{\"action\":\"deposit\",\"item\":\"diamonds\",\"count\":\"all\"," + at + "}");
+            helper.assertTrue(r.equals("Transferred 7x minecraft:diamond from player inventory into barrel [" + barrel.getX() + "," + barrel.getY() + "," + barrel.getZ() + "]"), "fuzzy deposit: " + r);
+            r = tool.run("OPEN_AND_TRANSFER", "{\"direction\":\"CONTAINER_TO_PLAYER\",\"item\":\"apples\",\"count\":2," + at + "}");
+            helper.assertTrue(r.startsWith("Transferred 2x minecraft:apple from barrel") && sp.getInventory().countItem(net.minecraft.world.item.Items.APPLE) == 2, "fuzzy withdraw: " + r);
+        } finally {
+            level.removeBlock(barrel, false);
+            sp.getInventory().clearContent();
+            resetAgentHooks();
+        }
+        helper.succeed();
+    }
+
+    /** The names the model really used in the logs ("heading_deg", "cruising", ...) are understood; the helm search reaches 48 blocks and says so. */
+    @GameTest(template = "empty")
+    public static void coraHelmAcceptsTheArgumentNamesModelsUse(GameTestHelper helper) {
+        var raw = com.google.gson.JsonParser.parseString("{\"heading_deg\":90,\"turn_deg\":-15,\"cruising\":true,\"altitude_y\":120,\"altitude_hold\":true,\"dock_90\":true}").getAsJsonObject();
+        var n = com.nkaralus.airship.cora.CoraWorldExecutor.normalizeHelmArgs(raw);
+        helper.assertTrue(n.get("heading").getAsInt() == 90 && n.get("turn_degrees").getAsInt() == -15 && n.get("cruise").getAsBoolean() && n.get("altitude").getAsInt() == 120
+                && n.get("level_hold").getAsBoolean() && n.get("dock").getAsBoolean(), "aliases were not mapped: " + n);
+        var throttle = com.nkaralus.airship.cora.CoraWorldExecutor.normalizeHelmArgs(com.google.gson.JsonParser.parseString("{\"cruise_throttle\":0.8}").getAsJsonObject());
+        helper.assertTrue(throttle.get("cruise").getAsBoolean(), "cruise_throttle > 0 means cruise on");
+        var packed = com.nkaralus.airship.cora.CoraWorldExecutor.normalizeHelmArgs(com.google.gson.JsonParser.parseString("{\"order\":\"{\\\"heading_deg\\\":180}\"}").getAsJsonObject());
+        helper.assertTrue(packed.get("heading").getAsInt() == 180 && !packed.has("order"), "an order that is JSON was not unpacked: " + packed);
+        var canonical = com.nkaralus.airship.cora.CoraWorldExecutor.normalizeHelmArgs(com.google.gson.JsonParser.parseString("{\"heading\":\"north\",\"heading_deg\":90}").getAsJsonObject());
+        helper.assertTrue(canonical.get("heading").getAsString().equals("north"), "a canonical key must win over its alias");
+        String none = com.nkaralus.airship.cora.CoraWorldExecutor.helmSet(helper.getLevel(), null, null, raw);
+        helper.assertTrue(none.equals("Blocked: no airship within 48 blocks"), "no ship: " + none);
+        helper.succeed();
+    }
+
+    /** What the player typed decides: put = deposit and take = withdraw (the model had them backwards in the logs), "the box I used last" = last container, craft is a command. */
+    @GameTest(template = "empty")
+    public static void coraReconcilesTransferDirectionAndInventoryIntents(GameTestHelper helper) {
+        var f = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        f.tool = "OPEN_AND_TRANSFER";
+        f.args = com.google.gson.JsonParser.parseString("{\"action\":\"take\",\"item\":\"diamonds\"}").getAsJsonObject();
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(f, "put diamonds from my inventory in the box I used last");
+        helper.assertTrue(f.args.get("action").getAsString().equals("deposit") && f.args.get("direction").getAsString().equals("PLAYER_TO_CONTAINER")
+                && f.args.get("container").getAsString().equals("last"), "put was not made a deposit into the last box: " + f.args);
+        var g = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        g.tool = "OPEN_AND_TRANSFER";
+        g.args = com.google.gson.JsonParser.parseString("{\"action\":\"deposit\",\"item\":\"iron\"}").getAsJsonObject();
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(g, "take the iron out of that chest");
+        helper.assertTrue(g.args.get("action").getAsString().equals("take") && g.args.get("direction").getAsString().equals("CONTAINER_TO_PLAYER"), "take was not made a withdrawal: " + g.args);
+        var h = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(h, "craft 4 sticks");
+        helper.assertTrue(h.tool.equals("CRAFT_ITEM") && h.args.get("item").getAsString().equals("minecraft:stick") && h.args.get("count").getAsInt() == 4, "craft was not a command: " + h.tool + h.args);
+        var k = new com.nkaralus.airship.cora.CoraAgentLoop.ToolFrame();
+        com.nkaralus.airship.cora.CoraAgentLoop.reconcile(k, "smelt 8 raw iron");
+        helper.assertTrue(k.tool.equals("SMELT_ITEM") && k.args.get("item").getAsString().equals("minecraft:raw_iron"), "smelt was not a command: " + k.tool + k.args);
+        for (String t : new String[]{"CRAFT_ITEM", "SMELT_ITEM", "EQUIP_ITEM", "SORT_CONTAINER", "FILL_STRUCTURE", "COLLECT_DROPS", "DOCK_HOLOGRAM"}) {
+            helper.assertTrue(com.nkaralus.airship.cora.CoraAgentLoop.CANONICAL_TOOLS.contains(t), t + " is not offered to the models");
+        }
+        helper.succeed();
+    }
+
+    /** Every turn's world view carries what the player looks at, their position, their last container, the nearest ship's telemetry and the lessons. */
+    @GameTest(template = "empty")
+    public static void coraWorldViewCarriesPerceptionAndLessons(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var ctx = new com.nkaralus.airship.cora.CoraContextWindow();
+        CoraMuleBridge.setContextForTest(ctx);
+        resetHarness();
+        var sp = agentPlayer(helper);
+        BlockPos stone = BlockPos.containing(sp.getEyePosition().add(sp.getLookAngle().scale(3.0)));
+        BlockPos chest = sp.blockPosition().offset(4, 0, 0);
+        try {
+            level.setBlock(stone, Blocks.STONE.defaultBlockState(), 3);
+            openChestAs(helper, sp, chest);
+            String view = com.nkaralus.airship.cora.CoraPerceptionScanner.scanWorldView(sp, ctx, List.of("When asked to put items away, use the box I used last."));
+            for (String key : new String[]{"\"player_pos\"", "\"crosshair_target\"", "\"minecraft:stone\"", "\"last_opened_container\"", "\"minecraft:chest\"", "\"recent_player_actions\"",
+                    "\"lessons\"", "use the box I used last"}) {
+                helper.assertTrue(view.contains(key), "the world view lacks " + key + ": " + view);
+            }
+        } finally {
+            level.removeBlock(stone, false);
+            level.removeBlock(chest, false);
+            resetHarness();
+            resetAgentHooks();
+        }
+        helper.succeed();
+    }
+
+    /** DOCK_HOLOGRAM wakes Cora if needed and docks her in the nearest emitter, or says there is none; the dock can be undone. */
+    @GameTest(template = "empty")
+    public static void coraDocksAsAHologramOnRequest(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        var log = new com.nkaralus.airship.cora.CoraWorldExecutor.UndoLog();
+        var tool = toolsFor(sp, log);
+        BlockPos emitter = sp.blockPosition().offset(3, 0, 0);
+        try {
+            String r = tool.run("DOCK_HOLOGRAM", "{}");
+            helper.assertTrue(r.startsWith("Blocked: No Forge Holo Emitter"), "no emitter: " + r);
+            level.setBlock(emitter, com.nkaralus.airship.cora.CoraRegistry.HOLO_EMITTER.get().defaultBlockState(), 3);
+            r = tool.run("DOCK_HOLOGRAM", "{}");
+            helper.assertTrue(r.equals("Docked in Hologram Form.") && com.nkaralus.airship.cora.CoraCompanions.findHologram(level, sp) != null, "DOCK_HOLOGRAM: " + r);
+            helper.assertTrue(tool.run("DOCK_HOLOGRAM", "{}").startsWith("Already docked"), "a second dock must say so");
+            undoAll(sp, log);
+            helper.assertTrue(com.nkaralus.airship.cora.CoraCompanions.findHologram(level, sp) == null && com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp) != null, "the dock was not undone");
+        } finally {
+            var holo = com.nkaralus.airship.cora.CoraCompanions.findHologram(level, sp);
+            if (holo != null) {
+                holo.discard();
+            }
+            var drone = com.nkaralus.airship.cora.CoraCompanions.findDrone(level, sp);
+            if (drone != null) {
+                drone.discard();
+            }
+            level.removeBlock(emitter, false);
+            resetAgentHooks();
+        }
         helper.succeed();
     }
 }
