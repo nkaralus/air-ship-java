@@ -73,7 +73,8 @@ public class AirshipHelmScreen extends Screen {
         button("screen.airship.fire_starboard", right, top + 2 * row, () -> order(ShipCommand.FIRE_STARBOARD));
         button("screen.airship.fire_all", left, top + 3 * row, () -> order(ShipCommand.FIRE_ALL));
         button("screen.airship.camera", right, top + 3 * row, ClientInput::toggleChaseCamera);
-        addRenderableWidget(Button.builder(Component.translatable("gui.done"), b -> onClose()).bounds(this.width / 2 - 60, top + 4 * row + 6, 120, BUTTON_H).build());
+        button("screen.airship.navigator", left, top + 4 * row + 6, () -> ClientHooks.openNavigatorScreen());
+        addRenderableWidget(Button.builder(Component.translatable("gui.done"), b -> onClose()).bounds(right, top + 4 * row + 6, BUTTON_W, BUTTON_H).build());
     }
 
     private static Component state(String key, boolean on) {

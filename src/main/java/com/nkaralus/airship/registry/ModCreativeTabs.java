@@ -25,6 +25,9 @@ public final class ModCreativeTabs {
                         output.accept(ModItems.LANDING_CLAMP.get());
                         output.accept(ModItems.SHIP_TELEGRAPH.get());
                         output.accept(ModItems.ASSEMBLER_WRENCH.get());
+                        output.accept(ModItems.NAVIGATOR_MAP.get());
+                        output.accept(ModItems.HOLO_HELM.get());
+                        output.accept(ModItems.CORNER_MARKER.get());
                         output.accept(ModItems.FIGHTER_KIT.get());
                         output.accept(ModItems.CORVETTE_KIT.get());
                         output.accept(ModItems.FRIGATE_KIT.get());

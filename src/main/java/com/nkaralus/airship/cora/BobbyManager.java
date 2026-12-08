@@ -273,6 +273,27 @@ public final class BobbyManager {
         return existing != null ? existing : spawn(player, st, level);
     }
 
+    /** "Cora, defend this area": Bobby (out of the Holo Dog Bed if need be) becomes the Guardian Robot Wolf and holds {@code post}. One honest line back. */
+    public static String defendArea(ServerPlayer player, BlockPos post, double radius) {
+        BobbyHoloEntity bobby = deploy(player);
+        if (bobby == null) {
+            return "Blocked: Bobby sleeps in a Holo Dog Bed; put one within " + BED_RADIUS + " blocks of you first";
+        }
+        bobby.startSentry(post, radius);
+        bobby.moveTo(post.getX() + 0.5, post.getY(), post.getZ() + 0.5, bobby.getYRot(), 0.0f);
+        return "Bobby is on guard at " + post.toShortString() + " as the Guardian Robot Wolf (radius " + (int) Math.max(4.0, Math.min(48.0, radius)) + ")";
+    }
+
+    /** Ends Area Guard Mode; he trots back to the player and reverts once calm. */
+    public static String standDown(ServerPlayer player) {
+        BobbyHoloEntity bobby = bobbyOf(player);
+        if (bobby == null || !bobby.isSentry()) {
+            return "Blocked: Bobby is not guarding anything";
+        }
+        bobby.stopSentry();
+        return "Bobby stands down and comes back to you";
+    }
+
     private static void dismiss(BobbyHoloEntity bobby) {
         if (bobby.level() instanceof ServerLevel server) {
             server.sendParticles(net.minecraft.core.particles.ParticleTypes.ELECTRIC_SPARK, bobby.getX(), bobby.getY() + 0.3, bobby.getZ(), 10, 0.2, 0.2, 0.2, 0.05);

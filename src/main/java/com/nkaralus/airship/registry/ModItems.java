@@ -32,5 +32,12 @@ public final class ModItems {
     public static final DeferredItem<Item> FRIGATE_KIT =
             ITEMS.register("frigate_kit", () -> new ShipKitItem(ShipKitItem.ShipClass.FRIGATE, new Item.Properties().stacksTo(16)));
 
+    public static final DeferredItem<Item> NAVIGATOR_MAP =
+            ITEMS.register("navigator_map", () -> new com.nkaralus.airship.item.NavigatorMapItem(new Item.Properties().stacksTo(1)));
+    public static final DeferredItem<Item> HOLO_HELM =
+            ITEMS.register("holo_helm", () -> new com.nkaralus.airship.item.HoloHelmItem(new Item.Properties().stacksTo(1)));
+    public static final DeferredItem<Item> CORNER_MARKER =
+            ITEMS.register("corner_marker", () -> new com.nkaralus.airship.item.CornerMarkerItem(new Item.Properties().stacksTo(2)));
+
     private ModItems() {}
 }

@@ -211,15 +211,12 @@ public final class CoraGameTests {
         var area = com.nkaralus.airship.cora.CornerMarkerCapture.capture20Tall(level, p1, p2, "watchtower");
         helper.assertTrue(area.height == 20 && area.blocks.size() >= 2, "Expected 20-tall area capture");
 
-        var guard = new com.nkaralus.airship.cora.BobbyGuardController();
-        guard.startDefending(p1, 16.0);
-        helper.assertTrue(guard.getForm() == com.nkaralus.airship.cora.BobbyGuardController.Form.GUARDIAN_WOLF,
-                "Expected GUARDIAN_WOLF form");
-        var zombie = net.minecraft.world.entity.EntityType.ZOMBIE.create(level);
-        zombie.setPos(p1.getX() + 3.0, p1.getY(), p1.getZ());
-        level.addFreshEntity(zombie);
-        int eliminated = guard.interceptHostiles(level);
-        helper.assertTrue(eliminated >= 1, "Expected Bobby to intercept zombie");
+        var sp0 = agentPlayer(helper);
+        com.nkaralus.airship.item.CornerMarkerItem.setCornersForTest(sp0, p1, p2);
+        var copy = com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("Cora, copy this area");
+        helper.assertTrue(copy != null && copy.tool.equals("SCAN_BUILDING") && copy.args.get("corners").getAsBoolean(), "copy this area must scan the marked corners");
+        var defend = com.nkaralus.airship.cora.CoraAgentLoop.fallbackFrame("Cora, defend this area");
+        helper.assertTrue(defend != null && defend.tool.equals("DEFEND_AREA"), "defend this area must be DEFEND_AREA");
         helper.succeed();
     }
 
@@ -1317,6 +1314,39 @@ public final class CoraGameTests {
                     helper.assertTrue(com.nkaralus.airship.cora.BobbyManager.idleTicks(sp.getUUID()) >= 160, "he came out before 8 seconds");
                     helper.assertTrue(com.nkaralus.airship.cora.BobbyLore.lines("player_idle_comfort").stream().anyMatch(said::contains), "Cora did not speak the idle line: " + said);
                     helper.assertTrue(bobby.getBbHeight() < 0.6f, "the Papillon must be small: " + bobby.getBbHeight());
+                    bobby.discard();
+                    level.removeBlock(bed, false);
+                    com.nkaralus.airship.cora.BobbyManager.resetForTest();
+                })
+                .thenSucceed();
+    }
+
+    /** "Cora, defend this area": Bobby becomes the Guardian Robot Wolf, goes to the zombie that wanders into the square and bites it; the sentry holds its post. */
+    @GameTest(template = "empty", timeoutTicks = 600, batch = "cora_batch_bobby_sentry")
+    public static void bobbySentryAttacksHostilesInTheGuardedArea(GameTestHelper helper) {
+        var level = helper.getLevel();
+        com.nkaralus.airship.cora.BobbyManager.resetForTest();
+        bobbyFloor(helper);
+        var sp = agentPlayer(helper);
+        com.nkaralus.airship.cora.BobbyManager.setSayHookForTest((p, line) -> {});
+        BlockPos bed = helper.absolutePos(new BlockPos(11, 2, 8));
+        level.setBlock(bed, com.nkaralus.airship.cora.CoraRegistry.HOLO_DOG_BED.get().defaultBlockState(), 3);
+        com.nkaralus.airship.cora.BobbyManager.tickPlayer(sp);
+        BlockPos post = helper.absolutePos(new BlockPos(14, 2, 8));
+        String reply = com.nkaralus.airship.cora.BobbyManager.defendArea(sp, post, 12.0);
+        helper.assertTrue(reply.startsWith("Bobby is on guard"), "defendArea said: " + reply);
+        var bobby = needBobby(helper, sp);
+        helper.assertTrue(bobby.isSentry() && bobby.getForm() == com.nkaralus.airship.cora.BobbyHoloEntity.Form.GUARDIAN_WOLF, "Bobby must be the sentry wolf");
+        var zombie = net.minecraft.world.entity.EntityType.ZOMBIE.create(level);
+        zombie.setNoAi(true);
+        zombie.setPos(post.getX() + 6.5, post.getY(), post.getZ() + 0.5);
+        level.addFreshEntity(zombie);
+        helper.startSequence()
+                .thenWaitUntil(() -> helper.assertTrue(!zombie.isAlive() || zombie.getHealth() < zombie.getMaxHealth(), "the sentry never bit the zombie"))
+                .thenExecute(() -> {
+                    helper.assertTrue(bobby.isSentry(), "the sentry must not leave guard mode");
+                    helper.assertTrue(com.nkaralus.airship.cora.BobbyManager.standDown(sp).startsWith("Bobby stands down") && !bobby.isSentry(), "stand down must end guard mode");
+                    zombie.discard();
                     bobby.discard();
                     level.removeBlock(bed, false);
                     com.nkaralus.airship.cora.BobbyManager.resetForTest();

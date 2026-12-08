@@ -772,7 +772,10 @@ public class AirshipEntity extends Entity {
                 if (drive < 0 && isCruising()) {
                     entityData.set(DATA_CRUISE, false);                // S brakes and cancels the standing cruise order
                 }
-                if (drive == 0 && isCruising()) {
+                boolean aligning = !Double.isNaN(travelStartX) && !Float.isNaN(headingTarget);   // a distance order first turns the bow onto its heading, then drives
+                if (aligning) {
+                    drive = 0.0;
+                } else if (drive == 0 && isCruising()) {
                     drive = 1.0;
                 }
                 double yawRad = Math.toRadians(getYRot());

@@ -581,6 +581,25 @@ public class AirshipGameTests {
                 .thenSucceed();
     }
 
+    /** The Area Navigator Map's waypoint order: the pilot's click turns the ship onto the heading and cruises there; a passenger's or a too-near click is refused. */
+    @GameTest(template = EMPTY, timeoutTicks = 500)
+    public static void navigatorWaypointTurnsTheShipEastAndFliesThere(GameTestHelper helper) {
+        Rig rig = deploy(helper, ShipClass.FIGHTER, 8, 44);
+        AirshipEntity ship = activateHelm(helper, rig);
+        Vec3 start = ship.position();
+        helper.assertTrue(com.nkaralus.airship.network.NavWaypointPayload.execute(rig.player(), (int) start.x, (int) start.z) < 0, "a waypoint on top of the ship must be refused");
+        double dist = com.nkaralus.airship.network.NavWaypointPayload.execute(rig.player(), (int) start.x + 24, (int) start.z);
+        helper.assertTrue(dist > 20.0 && dist < 28.0, "the pilot's waypoint was refused or mis-measured: " + dist);
+        helper.assertTrue(ship.isCruising(), "the waypoint must start the cruise");
+        helper.startSequence()
+                .thenExecuteFor(220, () -> holdInput(rig.player(), 0.0f, 0.0f))
+                .thenExecute(() -> {
+                    helper.assertTrue(ship.getX() - start.x > 20.0, "the ship did not fly toward the east waypoint: dx=" + (ship.getX() - start.x));
+                    helper.assertTrue(Math.abs(ship.getZ() - start.z) < 3.0, "the ship drifted off the heading: dz=" + (ship.getZ() - start.z));
+                })
+                .thenSucceed();
+    }
+
     @GameTest(template = EMPTY, timeoutTicks = 260)
     public static void cruiseModeHoldsFullSpeedHandsFreeAndSCancelsIt(GameTestHelper helper) {
         Rig rig = deploy(helper, ShipClass.FIGHTER, 24, 44);
@@ -931,7 +950,7 @@ public class AirshipGameTests {
     public static void everyAirshipItemHasASurvivalRecipe(GameTestHelper helper) {
         var manager = helper.getLevel().getServer().getRecipeManager();
         var registry = helper.getLevel().registryAccess();
-        String[] names = {"helm", "airship_cannon", "crew_seat", "landing_slab", "landing_clamp", "ship_telegraph", "assembler_wrench", "fighter_kit", "corvette_kit", "frigate_kit", "forge_holo_emitter", "cora_drone"};
+        String[] names = {"helm", "airship_cannon", "crew_seat", "landing_slab", "landing_clamp", "ship_telegraph", "assembler_wrench", "fighter_kit", "corvette_kit", "frigate_kit", "forge_holo_emitter", "cora_drone", "navigator_map", "holo_helm", "corner_marker"};
         for (String name : names) {
             var id = ResourceLocation.fromNamespaceAndPath("airship", name);
             var holder = manager.byKey(id);

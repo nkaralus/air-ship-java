@@ -196,7 +196,75 @@ public class BobbyHoloEntity extends PathfinderMob {
                 .stream().min(Comparator.comparingDouble(m -> m.distanceToSqr(player))).orElse(null);
     }
 
+    // ------------------------------------------------------------------------------------------------ sentry ("Cora, defend this area")
+
+    @Nullable
+    private BlockPos sentryPost;
+    private double sentryRadius = 16.0;
+
+    /** Area Guard Mode: Bobby becomes the Guardian Robot Wolf, sits at {@code post} and attacks every hostile that comes within {@code radius} of it. */
+    public void startSentry(BlockPos post, double radius) {
+        sentryPost = post.immutable();
+        sentryRadius = Math.max(4.0, Math.min(48.0, radius));
+        guardTarget = null;
+        calmTicks = 0;
+        setLap(false);
+        if (isCarryingBall()) {
+            entityData.set(DATA_CARRY, false);
+        }
+        setForm(Form.GUARDIAN_WOLF);
+    }
+
+    public void stopSentry() {
+        sentryPost = null;
+        guardTarget = null;
+    }
+
+    public boolean isSentry() {
+        return sentryPost != null;
+    }
+
+    @Nullable
+    public BlockPos sentryPost() {
+        return sentryPost;
+    }
+
+    @Nullable
+    private LivingEntity nextAreaThreat() {
+        net.minecraft.world.phys.AABB area = new net.minecraft.world.phys.AABB(sentryPost).inflate(sentryRadius);
+        return level().getEntitiesOfClass(net.minecraft.world.entity.monster.Monster.class, area, m -> m.isAlive() && !m.isRemoved())
+                .stream().min(Comparator.comparingDouble(m -> m.distanceToSqr(this))).orElse(null);
+    }
+
+    private void sentryTick() {
+        LivingEntity target = guardTarget;
+        if (target != null && (!target.isAlive() || target.isRemoved() || target.distanceToSqr(sentryPost.getX() + 0.5, sentryPost.getY(), sentryPost.getZ() + 0.5) > (sentryRadius + 8.0) * (sentryRadius + 8.0))) {
+            target = guardTarget = null;
+        }
+        if (target == null) {
+            target = guardTarget = nextAreaThreat();
+        }
+        if (biteCooldown > 0) {
+            biteCooldown--;
+        }
+        if (target != null) {
+            getLookControl().setLookAt(target);
+            getNavigation().moveTo(target, 1.5);
+            if (biteCooldown <= 0 && distanceToSqr(target) < 2.6 * 2.6) {
+                bite(target);
+            }
+        } else if (distanceToSqr(sentryPost.getX() + 0.5, sentryPost.getY(), sentryPost.getZ() + 0.5) > 4.0) {
+            getNavigation().moveTo(sentryPost.getX() + 0.5, sentryPost.getY(), sentryPost.getZ() + 0.5, 1.2);   // back to the post, then sit
+        } else {
+            getNavigation().stop();
+        }
+    }
+
     private void guardianTick(ServerPlayer player) {
+        if (sentryPost != null) {
+            sentryTick();
+            return;
+        }
         LivingEntity target = guardTarget;
         if (target != null && (!target.isAlive() || target.isRemoved() || target.distanceToSqr(player) > 24.0 * 24.0)) {
             target = guardTarget = null;
