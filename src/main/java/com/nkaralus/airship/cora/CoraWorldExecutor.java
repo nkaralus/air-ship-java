@@ -576,7 +576,14 @@ public final class CoraWorldExecutor {
         if (state.is(CoraRegistry.HOLO_EMITTER.get())) {
             return toggleEmitter(player);
         }
-        InteractionResult result = player.gameMode.useItemOn(player, level, player.getItemInHand(hand), hand, hit);
+        boolean sneaking = player.isShiftKeyDown();
+        player.setShiftKeyDown(false);                                       // Cora clicks like a standing player: sneaking with a block in hand would place it next to the lever instead of using it
+        InteractionResult result;
+        try {
+            result = player.gameMode.useItemOn(player, level, player.getItemInHand(hand), hand, hit);
+        } finally {
+            player.setShiftKeyDown(sneaking);
+        }
         return result.consumesAction() ? "Used " + name + " at " + at(pos) : "Blocked: " + name + " at " + at(pos) + " did nothing";
     }
 

@@ -1562,4 +1562,33 @@ public final class CoraGameTests {
         }
         helper.succeed();
     }
+
+    /** A lever still flips when the player is sneaking with a block in hand (the log said "lever did nothing"), and flips back on the second use. */
+    @GameTest(template = "empty")
+    public static void coraFlipsLeversEvenWhenYouAreSneakingWithAnItem(GameTestHelper helper) {
+        var level = helper.getLevel();
+        CoraMuleBridge.setContextForTest(new com.nkaralus.airship.cora.CoraContextWindow());
+        var sp = agentPlayer(helper);
+        var log = new com.nkaralus.airship.cora.CoraWorldExecutor.UndoLog();
+        var tool = toolsFor(sp, log);
+        BlockPos base = sp.blockPosition().offset(2, 0, 0);
+        BlockPos lever = base.above();
+        try {
+            level.setBlock(base, Blocks.STONE.defaultBlockState(), 3);
+            level.setBlock(lever, Blocks.LEVER.defaultBlockState().setValue(net.minecraft.world.level.block.LeverBlock.FACE, net.minecraft.world.level.block.state.properties.AttachFace.FLOOR), 3);
+            sp.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COBBLESTONE, 4));
+            sp.setShiftKeyDown(true);
+            String at = "{\"target\":\"block\",\"x\":" + lever.getX() + ",\"y\":" + lever.getY() + ",\"z\":" + lever.getZ() + "}";
+            String r = tool.run("USE_BLOCK_OR_ITEM", at);
+            helper.assertTrue(r.startsWith("Used minecraft:lever") && level.getBlockState(lever).getValue(net.minecraft.world.level.block.LeverBlock.POWERED), "sneaking lever: " + r);
+            r = tool.run("USE_BLOCK_OR_ITEM", at);
+            helper.assertTrue(r.startsWith("Used minecraft:lever") && !level.getBlockState(lever).getValue(net.minecraft.world.level.block.LeverBlock.POWERED), "second use: " + r);
+        } finally {
+            sp.setShiftKeyDown(false);
+            level.removeBlock(lever, false);
+            level.removeBlock(base, false);
+            resetAgentHooks();
+        }
+        helper.succeed();
+    }
 }
